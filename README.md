@@ -1,6 +1,7 @@
 # Nexis (coming Soon)
 
 
+# this is the beta 1 from nexis 
 NEXIS — Linux System Management, Diagnostics & Recovery Toolkit
 
 <p align="center">
