@@ -59,7 +59,7 @@ Add screenshots here once you have them, for example:
 </p>
 -->
 
-## ✨ Features
+##  Features
 
 <table>
 <tr>
@@ -210,7 +210,7 @@ Independent Python package with its own CLI.
 
 `nexis-core` is embedded in the main app as a Base64-encoded ZIP and is deployed during Recovery installation. Archive members are validated, and unsafe paths are rejected.
 
-## 🚑 Recovery System
+##  Recovery System
 
 > [!CAUTION]
 > Still under development and not 100% ready. Behavior may change, and it has not been tested on every setup.
