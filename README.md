@@ -175,7 +175,7 @@ Also included: global search across apps, fixes and drivers, an integrated termi
 
 </details>
 
-## 🏗️ Architecture
+##  Architecture
 
 NEXIS has two separate parts. The recovery engine does **not** depend on the GUI, which matters when the desktop itself is broken.
 
@@ -330,7 +330,7 @@ Installation pauses if a blocking prerequisite is missing.
 
 </details>
 
-## 🧭 Compatibility
+##  Compatibility
 
 | Area | Current implementation |
 |---|---|
