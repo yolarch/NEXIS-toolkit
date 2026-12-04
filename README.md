@@ -2,10 +2,9 @@
 
 # 🛡️ NEXIS
 
-**Linux system management, diagnostics & recovery toolkit**
+**CachyOS & Arch Linux system recovery, diagnostics and management toolkit**
 
-A modular platform for managing, diagnosing, maintaining and recovering your system.
-Built for **CachyOS / Arch Linux**.
+Diagnose boot and system problems, rebuild initramfs, manage packages, drivers and services, and get help after KDE Plasma crashes. All from one GTK4 app and an independent recovery engine (still in development).
 
 ![Status](https://img.shields.io/badge/status-beta%201-orange?style=for-the-badge)
 ![Version](https://img.shields.io/badge/source-v9.5.0-blue?style=for-the-badge)
@@ -13,20 +12,52 @@ Built for **CachyOS / Arch Linux**.
 ![GTK4](https://img.shields.io/badge/GTK4-libadwaita-4A86CF?style=for-the-badge&logo=gtk&logoColor=white)
 ![Arch](https://img.shields.io/badge/Arch-CachyOS-1793D1?style=for-the-badge&logo=archlinux&logoColor=white)
 
-[Features](#-features) · [Architecture](#-architecture) · [Recovery](#-recovery-system) · [Compatibility](#-compatibility) · [Tech](#-tech-stack)
+[Quick start](#-quick-start) · [Features](#-features) · [Architecture](#-architecture) · [Recovery](#-recovery-system) · [FAQ](#-faq) · [Compatibility](#-compatibility)
 
 </div>
 
 ---
 
+> [!WARNING]
+> **NEXIS is in beta and under active development.** Expect bugs and missing pieces. Features in the code have not been validated on every hardware configuration or distribution. Use it at your own risk, and keep your own backups.
+
+> [!CAUTION]
+> **The Recovery System is not 100% ready.** It is still under development and should not be your only way to recover a broken system. Review every repair plan before you confirm it, and always keep a live USB and your own backups available.
+
 > [!NOTE]
-> This document describes the implementation in the **NEXIS v9.5.0** source snapshot. The project is under active development. A feature existing in the code does not mean every hardware configuration or distribution has been independently validated.
+> This document describes the implementation in the **NEXIS v9.5.0** source snapshot.
 
 ## 💡 What is NEXIS?
 
 NEXIS combines a **graphical desktop app** with an **independent recovery engine**. The app handles everyday management. The engine inspects system state, finds critical problems, builds a repair plan, and runs repairs only after you confirm.
 
 It is not just a front end for installing packages. The recovery side has its own CLI, state collectors, diagnosis logic, repair planner, executor, snapshot manager and reporter.
+
+## 🚀 Quick start
+
+**Requirements:** Python 3.11+, GTK4, libadwaita, PyGObject, Pydantic 2+, and `pacman`. `yay` is needed for AUR features.
+
+```bash
+# 1. Install dependencies (Arch / CachyOS)
+sudo pacman -S --needed python python-gobject gtk4 libadwaita python-pydantic git
+
+# 2. Get NEXIS
+git clone https://github.com/yolarch/NEXIS_toolkit.git
+cd NEXIS_toolkit
+
+# 3. Run the desktop app
+python Nexis.py
+```
+
+To enable boot-time checks and crash recovery, open the **Recovery System** section in the app and run the Recovery install. It checks prerequisites first and stops if anything blocking is missing.
+
+<!--
+Add screenshots here once you have them, for example:
+<p align="center">
+  <img src="docs/screenshot-main.png" width="45%" alt="NEXIS main window">
+  <img src="docs/screenshot-recovery.png" width="45%" alt="NEXIS recovery section">
+</p>
+-->
 
 ## ✨ Features
 
@@ -181,6 +212,9 @@ Independent Python package with its own CLI.
 
 ## 🚑 Recovery System
 
+> [!CAUTION]
+> Still under development and not 100% ready. Behavior may change, and it has not been tested on every setup.
+
 ### How a repair runs
 
 ```mermaid
@@ -197,7 +231,7 @@ flowchart TD
 ```
 
 > [!IMPORTANT]
-> Finding a problem is never treated as permission to change the system. High-risk steps, like kernel or bootloader reinstall, get extra confirmation, and a snapshot is taken before any repair.
+> Finding a problem is never treated as permission to change the system. High-risk steps get extra confirmation, and a snapshot is taken before any repair.
 
 <table>
 <tr>
@@ -322,6 +356,71 @@ Installation pauses if a blocking prerequisite is missing.
 - Automatic rollback of every change (undo is per-operation)
 - That every Windows app or game will run
 - A universal Wayland display fix
+
+## ❓ FAQ
+
+<details>
+<summary><b>How do I fix a CachyOS system that won't boot?</b></summary>
+
+If the NEXIS Recovery system is installed, a boot-time health check inspects storage, kernel and bootloader state. On a critical finding it opens a text-based recovery screen on TTY1. NEXIS then shows the diagnosis and a repair plan, and only applies repairs after you confirm. Typical repairs include rebuilding the initramfs and reinstalling critical packages.
+
+> [!CAUTION]
+> The Recovery System is still under development and is not 100% ready. Don't rely on it as your only recovery option. It also has to be installed **before** a problem happens.
+
+</details>
+
+<details>
+<summary><b>How do I rebuild initramfs on CachyOS or Arch?</b></summary>
+
+In the app, use the **Boot Issues** fix, which runs `mkinitcpio -P`. A reboot is required afterwards. The recovery engine can also rebuild it as part of a planned repair.
+
+</details>
+
+<details>
+<summary><b>Can NEXIS recover from a KDE Plasma crash?</b></summary>
+
+Yes, on KDE Plasma. The Plasma watch service monitors `plasmashell` and `KWin`. If either stays down, it can open recovery on TTY1 with recent crash information. You can repair or skip, and nothing changes unless you confirm.
+
+</details>
+
+<details>
+<summary><b>Does NEXIS work on distributions other than CachyOS?</b></summary>
+
+Partly. Package management uses `pacman` and `yay`, so Arch-based systems share much of it, but that does not guarantee every feature works. GPU driver setup relies on CachyOS `chwd` profiles and refuses to run on other distributions. Crash monitoring is KDE Plasma only.
+
+</details>
+
+<details>
+<summary><b>Which bootloaders does the recovery system support?</b></summary>
+
+Limine, GRUB and systemd-boot. NEXIS detects the active one and adds a recovery entry to it. It never formats or replaces your EFI partition.
+
+</details>
+
+<details>
+<summary><b>Is a NEXIS snapshot a full backup?</b></summary>
+
+No. A snapshot is a JSON record of system state (storage, kernel, bootloader, initramfs, critical packages). It is used for comparison, not for restoring files. Package backups only store the names of explicitly installed packages.
+
+</details>
+
+<details>
+<summary><b>How do I back up and restore my installed packages on Arch?</b></summary>
+
+Use the **Packages** section. It saves explicitly installed pacman packages (`pacman -Qqe`) and AUR packages (`yay -Qqe`) as separate lists, and restores them with `pacman -S --needed` and `yay`.
+
+</details>
+
+<details>
+<summary><b>Does NEXIS run in the background all the time?</b></summary>
+
+No. The app runs when you open it. The boot check is a one-shot service with a timeout. Only the Plasma monitor is a persistent service.
+
+</details>
+
+## 🤝 Contributing & support
+
+Issues and suggestions are welcome. If NEXIS helped you, a ⭐ on the repo helps other CachyOS and Arch users find it. When reporting a bug, include your distribution, bootloader, desktop environment and the output of the Diagnostics scan.
 
 ## 🧰 Tech stack
 
