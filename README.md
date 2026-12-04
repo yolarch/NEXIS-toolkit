@@ -433,7 +433,7 @@ Issues and suggestions are welcome. If NEXIS helped you, a ⭐ on the repo helps
 | **Audio** | PipeWire, WirePlumber |
 | **Packaging** | ZIP archive embedded as Base64 |
 
-## 📐 Design principles
+##  Design principles
 
 - **Separation of responsibilities:** the GUI and recovery engine are independent.
 - **Explicit repair:** diagnose, plan, confirm, then execute.
