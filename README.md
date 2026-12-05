@@ -151,7 +151,7 @@ Also included: global search across apps, fixes and drivers, an integrated termi
 | Wi-Fi | Restarts NetworkManager, unblocks via `rfkill`. Advanced mode adds hardware checks and a network scan. |
 | No sound | Checks PipeWire, `pipewire-pulse`, `pipewire-alsa`, WirePlumber. PulseAudio fallback included. |
 | Advanced audio | PipeWire buffer config, Intel HDA power-saving, firmware packages, initramfs rebuild, XRUN inspection, ASUS-specific step. May need a reboot. |
-| Boot issues | Rebuilds initramfs with `mkinitcpio -P`. Reboot required. |
+| Boot issues | Rebuilds all configured initramfs presets with `mkinitcpio -P`. This is the GUI's broad Boot Issues action; use it when you intentionally want to regenerate every configured preset. Reboot required. |
 | Wrong clock | Enables NTP and `systemd-timesyncd`. |
 | Printer | Installs and starts CUPS, management at `http://localhost:631`. |
 | NVIDIA DRM modeset | Adds `nvidia_drm.modeset=1` to the GRUB configuration path. |
@@ -261,6 +261,19 @@ Structured JSON records of system state, with retention pruning. **Not** a disk 
 ![Limine](https://img.shields.io/badge/Limine-supported-success) ![GRUB](https://img.shields.io/badge/GRUB-supported-success) ![systemd-boot](https://img.shields.io/badge/systemd--boot-supported-success)
 
 NEXIS detects the active bootloader and adds a recovery entry to it. It never formats or creates an EFI partition, and it does not install an unrelated bootloader.
+
+## Verification and limits
+
+The current source checks include Python syntax compilation and validation of the embedded Recovery archive. They do not replace boot testing on real firmware and filesystems. The following VM smoke-test matrix is a proposed checklist for release testers; these cases are **not claimed as already tested**.
+
+| VM setup | Smoke-test checks |
+|---|---|
+| Limine + CachyOS default kernel | Confirm automatic detection selects Limine and the intended EFI mount; install, verify the Recovery menu entry, boot it, and check that the repair screen reaches the main system. |
+| GRUB + custom EFI mount (for example `/efi`) | Select GRUB and the mounted EFI path manually; confirm preflight uses those exact choices, install, verify GRUB config regeneration and the Recovery menu entry, then boot it. |
+| systemd-boot + kernel on EFI/XBOOTLDR | Confirm preflight finds the correct boot partition and refuses installation if the kernel is elsewhere; install and test the entry. |
+| Multiple kernels, including EAC | Confirm the running main kernel and owning package are named; verify only that kernel's preset is targeted, and EAC is left unchanged while independent repairs remain available. |
+| Failed install / rollback | Force a safe late-step failure in a disposable VM; verify prior files and boot entries are restored, newly created Recovery files are removed, and the interrupted-install journal is retained if rollback cannot finish. |
+
 
 <details>
 <summary><b>⌨️ Recovery CLI commands</b></summary>
@@ -372,7 +385,7 @@ If the NEXIS Recovery system is installed, a boot-time health check inspects sto
 <details>
 <summary><b>How do I rebuild initramfs on CachyOS or Arch?</b></summary>
 
-In the app, use the **Boot Issues** fix, which runs `mkinitcpio -P`. A reboot is required afterwards. The recovery engine can also rebuild it as part of a planned repair.
+In the app, **Boot Issues** runs `mkinitcpio -P`, rebuilding all configured presets. In contrast, nexis-core identifies the package owning the kernel currently running Recovery and rebuilds only that kernel's preset (`mkinitcpio -p <package>`). It skips kernel-related actions for an EAC kernel or when it cannot identify the main kernel; other independent repairs can still be offered. Reboot after either repair.
 
 </details>
 
