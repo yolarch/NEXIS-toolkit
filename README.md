@@ -13,6 +13,7 @@ Diagnose boot and system problems, rebuild initramfs, manage packages, drivers a
 ![Arch](https://img.shields.io/badge/Arch-CachyOS-1793D1?style=for-the-badge&logo=archlinux&logoColor=white)
 [![CodeQL](https://github.com)](https://github.com)
 
+
 [Quick start](#-quick-start) · [Features](#-features) · [Architecture](#-architecture) · [Recovery](#-recovery-system) · [FAQ](#-faq) · [Compatibility](#-compatibility)
 
 </div>
