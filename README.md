@@ -11,7 +11,6 @@ Diagnose boot and system problems, rebuild initramfs, manage packages, drivers a
 ![Python](https://img.shields.io/badge/python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![GTK4](https://img.shields.io/badge/GTK4-libadwaita-4A86CF?style=for-the-badge&logo=gtk&logoColor=white)
 ![Arch](https://img.shields.io/badge/Arch-CachyOS-1793D1?style=for-the-badge&logo=archlinux&logoColor=white)
-[![CodeQL](https://img.shields.io)](https://github.com)
 
 
 [Quick start](#-quick-start) · [Features](#-features) · [Architecture](#-architecture) · [Recovery](#-recovery-system) · [FAQ](#-faq) · [Compatibility](#-compatibility)
