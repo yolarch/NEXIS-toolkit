@@ -6,7 +6,7 @@
 
 Diagnose boot and system problems, rebuild initramfs, manage packages, drivers and services, and get help after KDE Plasma crashes. All from one GTK4 app and an independent recovery engine (still in development).
 
-![Status](https://img.shields.io/badge/status-beta%201-orange?style=for-the-badge)
+![Status](https://img.shields.io/badge/status-beta%202-orange?style=for-the-badge)
 ![Version](https://img.shields.io/badge/source-v9.5.0-blue?style=for-the-badge)
 ![Python](https://img.shields.io/badge/python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![GTK4](https://img.shields.io/badge/GTK4-libadwaita-4A86CF?style=for-the-badge&logo=gtk&logoColor=white)
