@@ -2,11 +2,139 @@
 # ============================================================
 #   NEXIS - CachyOS Toolkit
 #   GTK4 + libadwaita - Python
+#   v9.5.1 - Recovery System fixes (install no longer freezes, safer and more complete
+#            uninstall, corrected boot entries), loading screen + faster startup,
+#            smooth scrolling, easier navigation, sudo password reused for Update All,
+#            works on more systems (limited mode, dependency check)
 #   v9.5.0 - Global search bar (searches everything, not just apps)
 #           + Modern gradient search UI + Sidebar left-aligned labels
 #   DEV: yolarch / yolan
 #   IG:  @z7.nv
 # ============================================================
+
+import os
+import sys
+
+
+def _nexis_startup_check():
+    """Make sure Python, PyGObject, GTK 4 and libadwaita are usable.
+
+    If something is missing, say exactly what and how to install it on this
+    distro, offer to do it, and restart. A missing dependency should never end
+    in a bare Python traceback.
+    """
+    import shutil
+    import subprocess
+
+    problems = []
+    if sys.version_info < (3, 9):
+        problems.append("Python 3.9 or newer (this is Python %d.%d)" % sys.version_info[:2])
+    gi_module = None
+    try:
+        import gi as gi_module
+    except ImportError:
+        problems.append("the Python GTK bindings (PyGObject, 'python-gobject')")
+    if gi_module is not None:
+        for namespace, version, label in (("Gtk", "4.0", "GTK 4"), ("Adw", "1", "libadwaita")):
+            try:
+                gi_module.require_version(namespace, version)
+            except ValueError:
+                problems.append(label)
+        if not problems:
+            try:
+                from gi.repository import Gtk, Adw, GLib, Gdk  # noqa: F401
+            except (ImportError, ValueError) as exc:
+                problems.append(f"working GTK / libadwaita libraries ({exc})")
+    if not problems:
+        return
+
+    # A virtualenv / pyenv / conda Python often lacks the system's PyGObject while the
+    # system Python has it. Quietly restart with that one (once).
+    if gi_module is None and not os.environ.get("NEXIS_REEXEC"):
+        for candidate in ("/usr/bin/python3", "/usr/bin/python"):
+            if (os.path.exists(candidate)
+                    and os.path.abspath(candidate) != os.path.abspath(sys.executable)):
+                try:
+                    works = subprocess.run(
+                        [candidate, "-c",
+                         "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1')"],
+                        capture_output=True, timeout=20).returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    works = False
+                if works:
+                    os.environ["NEXIS_REEXEC"] = "1"
+                    os.execv(candidate, [candidate] + sys.argv)
+
+    plans = (
+        ("pacman", ["pacman", "-S", "--needed"], ["python-gobject", "gtk4", "libadwaita"]),
+        ("apt-get", ["apt-get", "install"], ["python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1"]),
+        ("dnf", ["dnf", "install"], ["python3-gobject", "gtk4", "libadwaita"]),
+        ("zypper", ["zypper", "install"],
+         ["python3-gobject", "typelib-1_0-Gtk-4_0", "typelib-1_0-Adw-1"]),
+        ("apk", ["apk", "add"], ["py3-gobject3", "gtk4.0", "libadwaita"]),
+        ("xbps-install", ["xbps-install", "-S"], ["python3-gobject", "gtk4", "libadwaita"]),
+    )
+    plan = next(((cmd, pkgs) for binary, cmd, pkgs in plans if shutil.which(binary)), None)
+    python_too_old = sys.version_info < (3, 9)
+    prefix = [] if (hasattr(os, "geteuid") and os.geteuid() == 0) else ["sudo"]
+    install_line = (" ".join(prefix + plan[0] + plan[1])
+                    if plan and not python_too_old else None)
+
+    lines = ["NEXIS can't start yet. This computer is missing:", ""]
+    lines += [f"  - {item}" for item in problems]
+    lines.append("")
+    if install_line:
+        lines += ["Install them with:", f"  {install_line}", ""]
+    elif python_too_old:
+        lines += ["Install a newer Python from your distribution, then run NEXIS again.", ""]
+    else:
+        lines += ["Install GTK 4, libadwaita and the Python GTK bindings (PyGObject) "
+                  "with your package manager, then run NEXIS again.", ""]
+    if sys.prefix != getattr(sys, "base_prefix", sys.prefix):
+        lines += ["Note: you are inside a Python virtual environment. Leave it, or create it "
+                  "with --system-site-packages, so it can see the system's GTK bindings.", ""]
+    message = "\n".join(lines)
+
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if interactive and install_line and not os.environ.get("NEXIS_RETRIED"):
+        print("\n" + message)
+        try:
+            answer = input("Install them now? [Y/n] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = "n"
+        if answer in ("", "y", "yes"):
+            result = subprocess.run(prefix + plan[0] + plan[1])
+            if result.returncode == 0:
+                print("\nInstalled. Starting NEXIS...\n")
+                os.environ["NEXIS_RETRIED"] = "1"      # only retry once; never loop
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+            print("\nThe installation did not finish. Fix the error above, or run the "
+                  "command shown, then start NEXIS again.")
+        sys.exit(1)
+
+    # No terminal (started from a menu/launcher): show a window if any tool exists,
+    # and always leave a readable note on disk and on stderr.
+    print(message, file=sys.stderr)
+    try:
+        note_dir = os.path.expanduser("~/.cache")
+        os.makedirs(note_dir, exist_ok=True)
+        with open(os.path.join(note_dir, "nexis-startup-error.txt"), "w", encoding="utf-8") as handle:
+            handle.write(message)
+    except OSError:
+        pass
+    for tool in (["zenity", "--error", "--no-markup", "--title=NEXIS", "--text", message],
+                 ["kdialog", "--error", message, "--title", "NEXIS"],
+                 ["xmessage", "-center", message]):
+        if shutil.which(tool[0]):
+            try:
+                subprocess.run(tool, timeout=600)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            break
+    sys.exit(1)
+
+
+_nexis_startup_check()
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -16,8 +144,9 @@ import subprocess, threading, shutil, os, pty, fcntl, select, termios, struct, s
 import base64 as _b64
 import shlex
 import time
+from pathlib import Path
 
-NEXIS_APP_VERSION = "9.5.0"
+NEXIS_APP_VERSION = "9.5.1"
 NEXIS_CORE_VERSION = "0.1.0"
 NEXIS_SCHEMA_VERSION = "1.0"
 NEXIS_RECOVERY_PAYLOAD_VERSION = 1
@@ -36,7 +165,7 @@ def _validate_recovery_local_core_destination(path):
 # ── Embedded nexis-core zip — decoded at module level so it is
 # ── available immediately when the app starts (before app.run())
 _NEXIS_CORE_ZIP_B64 = (
-    'UEsDBBQAAAAIACMhhl3NURy90gsAANAbAAAUAAAAbmV4aXMtY29yZS9SRUFETUUubWR9WV2z27YRfdevwIwf3M5IVJ00fbCfXH/l'
+    'UEsDBBQAAAAIACMhhl3NURy90QsAANAbAAAUAAAAbmV4aXMtY29yZS9SRUFETUUubWR9WV2z27YRfdevwIwf3M5IVJ00fbCfXH/l'
     '1ont8XXSTjsdEyJBERZJMAAoWf31PbsLkNSN2wePrilisZ9nz64eqXfmqw3qhfNms1n+VviMrVHhGqLpdyHqaLaqtvo4uGDDVo2d'
     'HgY7HLfKm1Fbv1Vh0GNoXdwqPdSqcn2Pz11nB6PMcKSPKZhaHa4sWK568+mt0uPY2UpH6wY+aWNQH03lzsZfcfJsvRt6M8RCfcK5'
     'N7/c8VuspMa/gOs9tHvKYtfCTH8wNZmBi0ZdnfQR3wel1T/vPuDBtXO63qpLazuzXFjpQflpYGF2gN1dB6Xz8dp6U8XuWmw2jx6p'
@@ -68,1001 +197,1003 @@ _NEXIS_CORE_ZIP_B64 = (
     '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'
-    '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'
-    'Y6wLCm9JyJVk0F/ZAMvxIWSzu8t8FABh2xoysidsopPzcC1ho/dOvuPlQOItysd+6HHkUEIudlOxB4hhLg5A2X4JBN/u4JBsuzDs'
-    'pGJKa+iGKY1P/q8vov4DUEsDBBQAAAAIAO0hhl37zqPpJwEAAD0DAAAqAAAAbmV4aXMtY29yZS9uZXhpc19jb3JlLmVnZy1pbmZv'
-    'L1NPVVJDRVMudHh0dZLRTgIxEEXf+ReWbzCKxhiFQHxuhu5QBtqZ2g7K/r1dEai4vDSZe+5Mdm/uYnr38DptQjuKXUyyRauNSvAj'
-    'xgPliTHEpMY0sftV7AbtDlMleKoGCRGUVuRJu2abhQfB2d8SOJZM+SJ5ca6+Hz0wXwk5gPkCtZuLmjACpT+zJK33cvn0ANXMEPNG'
-    'tFIUFOuf8b7kIWkwhwtcSX2kAv1OgrDOg7SkyOgHUQS7A4fDe7m8BZ6ZsZKwQefGxGuZzF+exs9vj7NBuJy9L+6ny0YPOshbjMgt'
-    'su2MJ97lm0ZkTZ2JQqy3TQk/9pTwtkElGo+fJYXeoZg1T/rXVC2r1VMIJkLKxO6KV1Wp1GMzDB7Q7svuf/rTk9NxEjZ9D/b5yniq'
-    'iwnAcGzoN1BLAwQUAAAACADtIYZdkwbXMgMAAAABAAAAMwAAAG5leGlzLWNvcmUvbmV4aXNfY29yZS5lZ2ctaW5mby9kZXBlbmRl'
-    'bmN5X2xpbmtzLnR4dOMCAFBLAwQUAAAACADtIYZdIvQMVCwAAAAuAAAALwAAAG5leGlzLWNvcmUvbmV4aXNfY29yZS5lZ2ctaW5m'
-    'by9lbnRyeV9wb2ludHMudHh0i07OzyvOz0mNL04uyiwoKY7lykutyCzWTc4vSlWwVQBz9JJzMq1yEzPzuABQSwMEFAAAAAgA7SGG'
-    'XQf+CSsjAAAAJwAAACsAAABuZXhpcy1jb3JlL25leGlzX2NvcmUuZWdnLWluZm8vcmVxdWlyZXMudHh0K6hMScwryUy2szXSM+Di'
-    'ik5JLYvlKqgsSS0ugVK6yfllXABQSwMEFAAAAAgA7SGGXUOMpN8IAAAABgAAACwAAABuZXhpcy1jb3JlL25leGlzX2NvcmUuZWdn'
-    'LWluZm8vdG9wX2xldmVsLnR4dMtLrcgs5gIAUEsDBBQAAAAIAGUhhl2N+sERNgEAABoCAAAZAAAAbmV4aXMtY29yZS9weXByb2pl'
-    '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'
-    '45s6/p+wyE66AvkrJwepIlElAzBSIwBb0HEAtFQGgHcQ+98prYo0+Q1QSwECFAMUAAAACAAjIYZdzVEcvdILAADQGwAAFAAAAAAA'
-    'AAAAAAAApIEAAAAAbmV4aXMtY29yZS9SRUFETUUubWRQSwECFAMUAAAACACqHoZdCPQb7boDAADpEAAAJQAAAAAAAAAAAAAApIEE'
-    'DAAAbmV4aXMtY29yZS9leGFtcGxlcy9zYW1wbGVfc3RhdGUuanNvblBLAQIUAxQAAAAIAHsghl2FsdqhegAAAI8AAAAcAAAAAAAA'
-    'AAAAAACkgQEQAABuZXhpcy1jb3JlL25leGlzL19faW5pdF9fLnB5UEsBAhQDFAAAAAgAqh6GXTMV60WAEQAAhEgAABsAAAAAAAAA'
-    'AAAAAKSBtRAAAG5leGlzLWNvcmUvbmV4aXMvY2hlY2tlci5weVBLAQIUAxQAAAAIAAYhhl08edvEuRUAAFNIAAAXAAAAAAAAAAAA'
-    'AACkgW4iAABuZXhpcy1jb3JlL25leGlzL2NsaS5weVBLAQIUAxQAAAAIAKoehl18qKcxFQAAABMAAAAnAAAAAAAAAAAAAACkgVw4'
-    'AABuZXhpcy1jb3JlL25leGlzL2NvbGxlY3RvcnMvX19pbml0X18ucHlQSwECFAMUAAAACACqHoZdwIEaLDsIAABTGAAAIwAAAAAA'
-    'AAAAAAAApIG2OAAAbmV4aXMtY29yZS9uZXhpcy9jb2xsZWN0b3JzL2Jvb3QucHlQSwECFAMUAAAACACqHoZdlybJpy4JAAAsIgAA'
-    'KAAAAAAAAAAAAAAApIEyQQAAbmV4aXMtY29yZS9uZXhpcy9jb2xsZWN0b3JzL2luaXRyYW1mcy5weVBLAQIUAxQAAAAIAKoehl0x'
-    'jt4ilg4AAD0zAAAlAAAAAAAAAAAAAACkgaZKAABuZXhpcy1jb3JlL25leGlzL2NvbGxlY3RvcnMva2VybmVsLnB5UEsBAhQDFAAA'
-    'AAgA0SCGXV4BQRK1CQAANxwAACcAAAAAAAAAAAAAAKSBf1kAAG5leGlzLWNvcmUvbmV4aXMvY29sbGVjdG9ycy9wYWNrYWdlcy5w'
-    'eVBLAQIUAxQAAAAIAKoehl1smnKX6hAAAFc2AAAmAAAAAAAAAAAAAACkgXljAABuZXhpcy1jb3JlL25leGlzL2NvbGxlY3RvcnMv'
-    'c3RvcmFnZS5weVBLAQIUAxQAAAAIAHsghl2zlF86TwAAAHwAAAAjAAAAAAAAAAAAAACkgad0AABuZXhpcy1jb3JlL25leGlzL2Nv'
-    'bXBhdGliaWxpdHkuanNvblBLAQIUAxQAAAAIAGgghl3SGv2rHgEAAMgBAAAhAAAAAAAAAAAAAACkgTd1AABuZXhpcy1jb3JlL25l'
-    'eGlzL2NvbXBhdGliaWxpdHkucHlQSwECFAMUAAAACAAGIYZdXaob0K4SAAA5TgAAHQAAAAAAAAAAAAAApIGUdgAAbmV4aXMtY29y'
-    'ZS9uZXhpcy9kaWFnbm9zaXMucHlQSwECFAMUAAAACACqHoZd5F9OHTsIAAAaFwAAGgAAAAAAAAAAAAAApIF9iQAAbmV4aXMtY29y'
-    'ZS9uZXhpcy9sb2dnZXIucHlQSwECFAMUAAAACACqHoZd/Q5CbMoMAAD7JgAAGwAAAAAAAAAAAAAApIHwkQAAbmV4aXMtY29yZS9u'
-    'ZXhpcy9wbGFubmVyLnB5UEsBAhQDFAAAAAgAqh6GXbnk1vARBwAAORQAACAAAAAAAAAAAAAAAKSB854AAG5leGlzLWNvcmUvbmV4'
-    'aXMvcGxhc21hX3dhdGNoLnB5UEsBAhQDFAAAAAgAriWGXXWgZ7wJNAAAvtAAABoAAAAAAAAAAAAAAKSBQqYAAG5leGlzLWNvcmUv'
-    'bmV4aXMvcmVwYWlyLnB5UEsBAhQDFAAAAAgADSGGXYSpyyy9CQAAzyIAABwAAAAAAAAAAAAAAKSBg9oAAG5leGlzLWNvcmUvbmV4'
-    'aXMvcmVwb3J0ZXIucHlQSwECFAMUAAAACABqIIZd8TWbmVYMAACdLgAAGgAAAAAAAAAAAAAApIF65AAAbmV4aXMtY29yZS9uZXhp'
-    'cy9zY2hlbWEucHlQSwECFAMUAAAACABxIIZd37A7QJsUAAB8SAAAHAAAAAAAAAAAAAAApIEI8QAAbmV4aXMtY29yZS9uZXhpcy9z'
-    'bmFwc2hvdC5weVBLAQIUAxQAAAAIAG4ghl0XRFje7QYAAH4TAAAZAAAAAAAAAAAAAACkgd0FAQBuZXhpcy1jb3JlL25leGlzL3N0'
-    'YXRlLnB5UEsBAhQDFAAAAAgA7SGGXfvOo+knAQAAPQMAACoAAAAAAAAAAAAAAKSBAQ0BAG5leGlzLWNvcmUvbmV4aXNfY29yZS5l'
-    'Z2ctaW5mby9TT1VSQ0VTLnR4dFBLAQIUAxQAAAAIAO0hhl2TBtcyAwAAAAEAAAAzAAAAAAAAAAAAAACkgXAOAQBuZXhpcy1jb3Jl'
-    'L25leGlzX2NvcmUuZWdnLWluZm8vZGVwZW5kZW5jeV9saW5rcy50eHRQSwECFAMUAAAACADtIYZdIvQMVCwAAAAuAAAALwAAAAAA'
-    'AAAAAAAApIHEDgEAbmV4aXMtY29yZS9uZXhpc19jb3JlLmVnZy1pbmZvL2VudHJ5X3BvaW50cy50eHRQSwECFAMUAAAACADtIYZd'
-    'B/4JKyMAAAAnAAAAKwAAAAAAAAAAAAAApIE9DwEAbmV4aXMtY29yZS9uZXhpc19jb3JlLmVnZy1pbmZvL3JlcXVpcmVzLnR4dFBL'
-    'AQIUAxQAAAAIAO0hhl1DjKTfCAAAAAYAAAAsAAAAAAAAAAAAAACkgakPAQBuZXhpcy1jb3JlL25leGlzX2NvcmUuZWdnLWluZm8v'
-    'dG9wX2xldmVsLnR4dFBLAQIUAxQAAAAIAGUhhl2N+sERNgEAABoCAAAZAAAAAAAAAAAAAACkgfsPAQBuZXhpcy1jb3JlL3B5cHJv'
-    'amVjdC50b21sUEsBAhQDFAAAAAgAAyCGXYvvEK2eAQAA1QQAACAAAAAAAAAAAAAAAKSBaBEBAG5leGlzLWNvcmUvdGVzdHMvdGVz'
-    'dF9jaGVja2VyLnB5UEsBAhQDFAAAAAgA1iCGXbhhK8ItAwAACwgAACoAAAAAAAAAAAAAAKSBRBMBAG5leGlzLWNvcmUvdGVzdHMv'
-    'dGVzdF9jb2xsZWN0b3JfcGFyc2luZy5weVBLAQIUAxQAAAAIADIfhl3cCGUs2gEAAHIEAAAgAAAAAAAAAAAAAACkgbkWAQBuZXhp'
-    'cy1jb3JlL3Rlc3RzL3Rlc3RfcGxhbm5lci5weVBLAQIUAxQAAAAIADIfhl2443LsPwMAAEwLAAAoAAAAAAAAAAAAAACkgdEYAQBu'
-    'ZXhpcy1jb3JlL3Rlc3RzL3Rlc3RfcmVwYWlyX2V4ZWN1dG9yLnB5UEsBAhQDFAAAAAgAFCGGXbcuIEprAgAAewYAADMAAAAAAAAA'
-    'AAAAAKSBVhwBAG5leGlzLWNvcmUvdGVzdHMvdGVzdF9yZXBvcnRlcl9jb2xsZWN0aW9uX3N0YXR1cy5weVBLAQIUAxQAAAAIAIYg'
-    'hl1u3l8IjwIAALMHAAApAAAAAAAAAAAAAACkgRIfAQBuZXhpcy1jb3JlL3Rlc3RzL3Rlc3Rfc25hcHNob3RfbWFuYWdlci5weVBL'
-    'BQYAAAAAIgAiAKwKAADoIQEAAAA='
+    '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'
+    'FXnCO+eKM26yOKp3ibvMJIzW1yczCl24j6nwJxZytLEv0RJmH9XShASOwagASChMI6BMBZVmwhLWCd6VhGwekSwCd+wl5I/qQhIy'
+    '03HDTVfKUm8KrHeOnf1K5aakktWqZs7Ndltd6xplYYMmeenZeir4TP77CkbWrzVBczgfCYinsatwB+CxTuna2fWLSBuGt+Yn7Nrr'
+    'BPp0uwAiA3roVtj+o0OBNjJBz/rNv88TgoaIfRzfRBBCqNUfHMVZpBzPs72vO9Zk8UjfkXDlypUtpGbcZ89O3/yqWb8QukSSn9Rd'
+    '6cp7HlluIo2SMqbbEdxAX4Eu1zxtw9mM3CS8wGsdd3RdpBIcUXN6m11U/tIxxQ0buM65LJem50kHczzdn+xbqNvjI4+LRVT4hKM3'
+    '/FppvtQJNCnGdvxN6ex0psc1fCAkT3lZr6RY6oCGTx//XXU94uUi2+B30Gmp6qk6k1WxcFtu83rbavxAm96Nb/xFQtHepsPZ5e91'
+    'N6UOea+tmW/OTTrHC6mvSz838tjOLZHnfm2PvL2eTJD7LdxD8PRWkDfXbE0J+g5c24BqXsV+1W7e1aA+sgLdUKQt5Ja2ziO2t7W7'
+    'UL9stWKoLWIWP7JQUlA23aTZJdUDafmbJdZbrIt2nK65Z9QOFDR/X+n2BvhVDn8ECnfMwh4ciEopUWnqWZLHOChKCWeOzdk9KmX/'
+    'DhNUf5Dxq1Td456lKxFTMQj2/YcPu5NSqE1Af9fxj6ZPDt8c9WaRS4RchLpYBpSdWz3r5rWyUVC9VBej/wBQSwMEFAAAAAgAqh6G'
+    'XWyacpfhEAAAVzYAACYAAABuZXhpcy1jb3JlL25leGlzL2NvbGxlY3RvcnMvc3RvcmFnZS5wec076W7cONL/+yn4KRhAAmTZmWT2'
+    '6GwPPo/j2fWuj8B2drFfx9CoJbZbY11DUnYMr4F5iH2GfbB5kq0qkhKlbh9JBoOvkbglHlVk3VVke543qfjHXEZpXRQ8VbWQkYS/'
+    'ySWf/PLvn3+tf5M9DV4yA5zl1bIWZaLyumKtzKtL9v79wVvJ/Ipfc8Eyfp2nnFVJyWUQTXazTDLBk6yuilvoVAALZ/7y879ZWpcl'
+    'PCZLBfMSlopErpi/zAsub6XiJSvrtlI8Y6IGSB7seLIUdcnieNmqVvA4ZnnZ1EKxpKpqRUuSk4lp+1HWlX2upX0S3D7JdtGIOuVS'
+    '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'
+    '4HW89BxC50Lqc1nlidGnocLcZFsWaJx5q2FZr4DIANIcziV2ACaoMglayVzErSaj1fUMd05NrwIhg22GqcZKe/byvdoEXoJnED3R'
+    'FKLumUbyoJCFZxLZhWzXd3eVS75tTgFEY9ZpoXbcMD4sVyhpAD4Dp7LMn+hClApzC4AB8SHvMRY4Zk446u0lshc/es+SSEEnhZkR'
+    'Bcc8aauV4Wns/9x14LgqsRIgyr1y3MneveppdJq3Lrjro/kLOXmUADtkJg6nk3SL/gb+XBXQJi6JXnGisNA5GAPwZ1Zm8E5LtwPM'
+    '2AJooWjqlaU0DznsUxj59A2M4UQnKwbvQuv0PAl6jLB7azcNaMcaB+RWj38FAx3sJp772u4sHlRFAv88Y93Q2LY2bYiGdRdAHdtZ'
+    'LDT2etneO7hDY81++4fPlmHRer25w8JJcyAW5o1X3tV61fJ3KPimMEUDo74D7zP5j3g9Xi+g2+WdCXCPHB+5u1umtdz76rizB9Vp'
+    'guSujszuIjaXcj3kNZiypkMkH0Iy8FIeNoPtPfBqKNY88Zy8fUu6S9sNp0s8dW/5sr9QV9ldW7WLEAWTAgs8xdYEkA++S6gIlu1+'
+    'Xz8AYivqQZNdpfsBRRd29PZBisPue5DXvrGGWbxODPe07Xsr5oWO+W3mNqYf/P2kL8EhW873XzCYy6Ab+qFxTdvmsiYxDRb41H2l'
+    'dz+FIbOjWGaFVEKDSyeu+jGwOyvpARP/nHn3oOib4rA5XiS33XbKeeG1f7DyRyPEMcKnQxSZx3QUYTcTRdS9FJlQnNyYBvRsA08i'
+    '2+v4o/8BUEsDBBQAAAAIAK4lhl11oGe8NTQAAL7QAAAaAAAAbmV4aXMtY29yZS9uZXhpcy9yZXBhaXIucHntfdt23EaS4Du/Ihfq'
+    'HqLsqqJ8GZ9Zarg9sky72dZQPKLU3TMUuwQWUCRMFFAGqkSxaZ7TZx7maR7m7Prs7sN+wn7Cfo2/ZOOWNyDrQkryuudsHVusAjIj'
+    'IyMjIiMiIzOjKNoqs7d5M6yzWZLXWz/9+Je1/20dXSRNpj5VP/3lR/Wc6qnsbTZezKt6uLX1PGuq4k3WqGQ8z6tSlckUfkzqaqpm'
+    'RVKWWT2cXau8nFeqzpJCjavpNClTKF+mql6UjZpfZFMA9G12rdKsyc9LeFxkze6WUgN1mL3JajVOiiJL1VU+v6gWc2h+VuTjfK4W'
+    'Db6sykleTxNsnursQ5VrjU/eqKI6P4fahAGiP4QH6iybVHVGWCSTeVZTzcdUp0G8AOUmTzM1vqiraq6uLjJ8BAQYVwR+WqUZt5aM'
+    'L3RjFwCuAJRy7B78WxXJHFqeLEp+jyTMkuYacZlnzXwHECqSMQN6ns0XNTTONAa6Loq5mgG0Zp7NqGpJxGjyIivnxbVqroAs1RVQ'
+    'O8mLRZ01WwCHax8B6ZX6WAUpxJ+ffvwX+/2//58tfPJvmzDETz/+OxX+F6XpCQNMP3/6139X//TspXr8fF/9dv/5PhX7MQThf3ee'
+    '/E+DDMFyieC8ITyp3aqeE2ttRcDUW8Rvo9FkASTMRiOVT7EADEJZzanbQBt51izOZnU1zppGP6nMt1nV5G9nyfxCP6gzU+1iMc8L'
+    'bihN5sm4SJoGOF1em0d9NcmzIuWCCKrIz3ShI4RML+bXs7w818+fwDgmZ0XWV89miGxSSI9YWIl/a9On2Swr09Gszt8Ac43gZV+d'
+    'Z/MRl+ojt49SkG0HgAiihrBP0gvtHANtoFHLMvr7MXCcC6AZg4wmuv6XIBD/COzfV99mdZkVB9PkPMMHhXlS5vM6mU4aerq1hQK3'
+    '52AZj0aoJ0aj3tbW1gPFPKCE5YE2QNfNOPGX+N/W1j8YbtiifxXSk3u3S/zL6mJXgWjX9KBZjJEjd9VZVRX0BPTcbDHnIkA7YHJ8'
+    'mtV1Ve+q1tMGxxGf+iMLBfwHw6P9w68ODr/ZolppNgGRAUCjUdxkxaSnBv8F4e4aecsnCl8MG4bWAXf87cHR0f5XtgLLJqoxNYlQ'
+    'p91Qfe7u7a5qLnPg3lTF/Jx6o+C/7TRDps7K8bValMkb0GcoD9u3vcjARiQWDXb6p//13yKLG1NOZQVMUvDqf9gaDiY3XPu2jRD/'
+    'ZFojIm20qhKQAP3SHdKjOpsU+fnF3B1X0EVHWT2Q2QDmu6aiCS4B1VKD8i5hyiqbZJKJ5pSJEpCr56APhpEM6FlRjS+zdFel+Xh+'
+    'AmMCYp039O30FEhAKiaGAUyg6dEE2qvq6z0s3KP6IK7jy8atjjXXVDRMQa0TS/QNpxIQ7hD9IGY5BPLYwSfaCebDJptLKzGD6KuT'
+    '096QlVfMgJwmhVTdRqkd0/fd9th6bYJ+cRsLjZo7rezKVILfgVbcipXU5eTCgg7uoLxH1aUVIRThDqJQKK4Ns4LpoWo0Jwh/QcEB'
+    'iRN6llqQbdQ64E/qMEwUk3qp/H79+ODp/lentl2Rzw/esCiO000VUZGXGYr+yal5FGzV10RUS7McwIvrXq+j22T0emQJgrUgWkUI'
+    '0VsBMXpVPi4Kss4aNGtnRYbGnozxZFEU18PINogKyofGo4zdqkUjtXolbNA79arlmj98aB38JoDg19wE4QjabruvtoffVXkZM4Te'
+    'rYOgS5Ul/Q+0cSwqvdvEkk4Z0F7jwk6AcsS1qRnPPDi+yIDc8A/axP/PZ/l3MA+I38HFiMdTUPFGufXF19g1VuCJaG3UsyQU8wUw'
+    '2QkqmL4yat1MPfT3ObguUFxcNJxFyW1SSX2+mMIENEjqOgHfAey5cp6PwV6tpLXiWvs8iWAyZIjil8TC2dhqClMm/YW5sjdkMf76'
+    '4I9gC9BEl1eLBsCB85E69vYQ+zwcDvtqnk8zgLD32cOHvT74Vjm4UOKayCv4CQDAxJ/mJWgM8hJhOquz8RyQy4tUaaDqGL0ix7Nk'
+    'tQ5kmEMnFucXwDLg6MWzZDxNyIeb4Ww7XhRJrdtuZskV9PB8dr4D/w/AnC3Z6wA/DYDnk2uoNL6E5wod1AS9jKanxjBtgX4D1MAn'
+    'rq5Kp69owYLHlk8YDCAPreL8D67hZU7e7Nk1PZcOA1EuKjBhwAUeg2TB4IAPCXiTz8dWHraMFclnhVdFNpljR0t0JZIGLJYZOKAw'
+    'PrNqDk3lNKQXVZHi+wnIO4HByRIGMxueDxXTZLtR6Rk977GtMkdnl2ZVlZGzC/1qsu8XmipC6aH6On/LHdEWDPVIXiOpc+gFEkao'
+    'os5hRGYEI6YqozK7GgGxGuDAvRf1ImM9jBTS0P7w22dP97kiMIUm19BjeuPIIRlGFbMA6DLU53kDXD1PynGG8tZXMQpcn0Wp10Mz'
+    'D0uhKLaV0dcJqOw+NAL/H5TAi6Ubv5gumrk6gwGqykE2nc2vjYgpErEm0lgk5XXcwgSK9tm8gfajV28fPoyQXPCYtCX+hZ+AVG8l'
+    'Vk+E0rplixXABgI2JmRy+PIpjBMIEmMFFd6AYkFSIFV6GlWJdgCTIsK+fQev293g4rYn+BrIP0S/d5g3yVkjRXqdaQRKOyVhtC91'
+    '0QAgEHz9thf0NjyicB+wqiEHCD46ssSigFVVLNDxxaFrrqfYuOgWMO+s/yBEOomSenwx4PahAYMXxrPwi0atrz7CKmLV6LgBSS3x'
+    'JX/lt/P62nYEpQMacjTlUQXTa+z1FEH3vScNToh73HX/BennPRfewdF+pwzo7tVl5tnbOUllu2pIcvtKPejKOvBGpa5AJ8AIoFR7'
+    '+m1eVQaw5RCPNLY7eroBQmELQxTERZmPQQPH7nwSYg+qwN/HVUoW6UM9jQ1RVGZxT8PXv63h9naczdy40fAFN7f/dgZM0zLDOtjT'
+    'AJ/naOch54CTgr9iQmmWp13JwFJIqtl5jCX7mnGGxwfffHvw9KlfQ7A7YtSeVtXlYrZPUYIuFugBwSAlBXBueq3OQby9Qh269rA4'
+    'FIZhTPNmnNQ4+VwrjGpKgGKtMIqGwhFKsQ5HWxWMFExCHqvY2T4Vt1/6tk9/0JIEKYJnq1QimvlQBA1HMrMmeZmORGfH8le82bXW'
+    'lnFBYJp5WiFBWI94hhV2KS/fVJekWlgmUYMl6jXZFq8Vxg3z+bVx7mVekuY7Hi3FGYdUVyPMswTXxunB6CqcJIBbsvJNXlclOcDR'
+    '0eMXv0XK7yyaegfm8KTYac7yctf5bX7aF/SFf8I/UW/YzADpWFRdk80cvQuynOYpB5i0LiSbXU8HBr9hwcIEpRBEX8+enhtm1Tza'
+    'KLGBzqYAvE3I7LQv+vjwj6Nn34bnAg8lg0qrbe1vRK6H8diL4v8VxiChK7QcodchoO9ZjoszMjQjmhR/EBanFRgx7q2PPwQgXHoP'
+    'i6mf/vW/GiMTiFMAPNVcg7s3tQWjnWk538FpMvLKiz9R60UTsrxpFYKlc1otyvkIQcRBaSQxbAdPtRw9A33gotNXO2i4EEy2SqGN'
+    'vKT2VHyVbYPJrBGjsFsOtgYY6WKhQ1X0YcEYpnWq76ozhEZuyDRLsBa49J0lIPQg0L0AS5XhwDSdzdVjIMXOExiK62fHisyRMstS'
+    'nPHQGilImbAhb9DV61HXHP4FgLLyg1OntstwGS1vG7+Tji55oB6LjmdOMM6GGQnwIedA4WTGFn8DOIMGfs2AXjuAYtSgjfZgePQQ'
+    '2suXB1/ZDjSAFZapga2kJ5oiDGZfVgyRphgIxTUpaH8xhr4P1e/Zx8pRd1Tl9lx9h3YbTFdg1Zr+Elku+4psATYEyIs+iQiFGYg7'
+    'mmfR4PtIK/dTX9FcBvWF5a84sgwJMNiqmUT/KEMEdLphuIHIxVIoAfvM/1C4eW8Sadja+k6U7Rc5k9EKIPyJAuMLOpPAETD2OJlH'
+    'CT8JOj5QT60gUWMkS0lxBY6M4VERIp4BXTEaCpAXAJ0khkRIliVJTtgJz0m40gGXobmCHXBsS2Ac7x89fv74xT4zf1xnlpqj+oq1'
+    'Fpn12KmzjBY3eZmV4hwkyKC3GKWN+SXaiU6NF+QyymZMEnmqJ3a0Uk9YBYmDKgYMhgKlXS1KIMX4ggwJNG3ArtLa6WleLt66gwE4'
+    '5XMBc0GhN4zCVNMMeotqFhz4LJsBTa/ADDgnEoHNLW01GO6pcDU+B7ILFHThYCRUNbHrybyqigAl0jPc2oQCKxmcmRvIk1YZszW3'
+    'gqZch8EXZfZ2lqFKWMPrUcMrl2Na4GWPA0NNySQrriNj/LV45w5zzAP1muVlgEkD9PU1fPl+AeZEQ5w7xBUgHegipqsTMlCvQJ+a'
+    'mM0DXoAnAxEQpNVUPaKkeK+SBvUdywI3eUWjhsIjkTuBdJ6VoCbHmBIwzcnvYuoSIJi2dGIBvEQhQ1wiwR3jMFkxEUA4FNjoVVVf'
+    'RoA2TTUABMwh4JorEFSNUjRULxtgpEVamaQLw0IUDMBpLUv9ZAlnTrR6XzsdlPKRMA0F0Js8UY6L3UNuxbqu/uhLIKWPzL4ok+lZ'
+    'fr4A4jOLjqcURme+JJmu8F/pfb++Egl3Qhy0XngSYdfw5bqaS7UJxZTcIIeY99UliWFkR4siPOhgFhXQ2A2tMziYAeDLrVF5Pr9J'
+    'AgjyD2k/DHASe9DgsIksblNAYFuSAJ1y++IIDIV2imJ0Sev4sawmBsSmL9OIlHTetpMCTvtby+y457o9CfdeZA6b4XIBKwNuaSAK'
+    'kRvUAdm2W+VhpUNJ3kPyDpa9IZgrtX+bRptP8dGhlSI9CQueoAZMdx8BYu5zmCPKc7CSZCIh7PcCXdJUILkkD4gCNQ1ySQw8zF7k'
+    'cBhxDBzfk4+HrzzcoZhJhBmWVT2lIBf+01P/aU+Ztpzy1KSpc5Y0GeZ3cB0PjTcYbVv8eRD1upHN90RlNEJarKPJmSNTMgVBjkAr'
+    'J0W+nt4c+O+SnPnPDRfV0Cwmy+2p2C+sX5Af3/PqCN/W2RCXDKfJHPz+Ojp5PPjnZPDnh4P//A/D0ceD04+BANLiz0M4X8oUaPdy'
+    'nk9yTm7bjHI4x3lUAHuHKAB/hQmZhKIQvXdCsa6yfK99nkT7j5/oLmzfCEK329oGbxYzyjRLOSwPMxlm0Y114tsmJvlhkETgRU7B'
+    'Uke3id1wrQgTp80NoAtoMsQPcXYAQ2Ca5JS+iPAo+Q0IjYqyt3QScxw1slLRHJc+WtT67JWU4Cie10maDdVXWZGfZWBAgNWlqmk+'
+    'd+AMBmIawGR+xEtvMJWBJQDzmWYqjPeIO8j5lfOGfOPCgYMZHKhP0IxlN1TQAdBgZTWS46nNi/GixmU26zGeRLzIRXP7Mf07KCvJ'
+    'iLRCddqZxNc4AQGe60bK/c/EzndIl7CK0rQxvKjiG1RYt9qRuAv/C5fjSGNGE+c4TaInZGGy1tF8Z9qz5jP4+002ml5iDGU8y6vR'
+    'DAYvm8e4LGCTc3hNupWj5Mzw6GTg5A5TDS3TMoo7rIrBxc/PS1q6eiTprRmolgUGF7k1jqiaWR5fZqHMpptbXtgyAOEZ6FTMy8Co'
+    'Yh396VXzUfz46dPRJbTyg+jX0alVtKPTj0aEVQ9K7mHp4Ue/we+/EsqjCsC0BFRPSAOePylRwVVQotDxuVb0SmrqeKg/Jz6IWoFM'
+    '4E5wwxY2fkKzAnTI9m7IEwUC7bVbpldrIOL03Afb/wqgUvkhxeCb2IMG711M4+1oGwRoO2qvwn2/qCgaDOVPHnayVcC9jOFNT/29'
+    '+hQpgaUGn5yiLUEVuysVdZKDxP8ex5rWMuJJNE0KoD8uItwg7rcOLVrmC7GIIPPJLjRk7exOCo5TVltDD0B6PulBNzoLQUJeroPT'
+    'QXkdz8Gvo6QCfoosYh7F0a9Q37zGf169on9JDb2qOwQMdFi6aVYwKQESph4tR6gUIh+5ZJoZVDjBnr+e4BuiN/1e2zSFVEDAMBTQ'
+    'oXbjNOqBF+gcUGIpH4mxyuV4fUKLoJ6OaBkJk7samvTiG0tJZlL+bfo1hP5PgU91j4dZmYogsfhGvVvPsnJREVNVGnUUfJsIkWgf'
+    'In+ajQtMuDBjoPvAqRgg62CqzCnthtUaw3fUBpucpTpxkOmrjwSP047yuKP5vnZEpTeoBsA4oN0JkohKFCkHelGcIO8qnnKsHefS'
+    'ENecNqafSw+JbGCA8qrOOXHGs8zD7aHL0XVHnBK9DfAwsyub/hS6AFBgxf45S227KNIrGmUfyB1QocQmKPjOxzIMUFlqoIgF/j55'
+    'd5E4XYnhFMyIHKZxPedqoax5cw9tV0HnABVMmmEaBdmVvkXisbZA0KZEc5F8+rdfjJJ5zPy1fAHWtylkrcpNdBP7dSYmbOXEdbmV'
+    'ZjFlM4+su/lF17Tj+EzHvOOWTPa3zQp3LaaLpLnQ4kEA9NwMxoZ23v4Un4A9kQwmjwdfn9588fktWBHowDFEj2ixM/nGn/S0u4OL'
+    '2TScDJ2CVTHjN4kO2PtSprsaVWQQI7kmpENG9yjXWzJGZ2Do4UwvfyUDEQ2qZSmIoSRssu0ItEJAWTpYzJjFZebhJR0McYvhz66I'
+    'rA6NQWWWi5mx6/QWJicf0ub7Yr+QxdkvRKsf5glB3+FrmWywJFr9MD3aqZ9Ly1ueiPiRP4VyXUoVAqE89fVqeDFhPDPcxhCDXNfS'
+    '7+2lKJcENrd27NjpTGoeXdDP1qRvp/Dip2PuMccRjLRPPDwysuPL5lK0dXVUSkwmrtimUrgrpjb3QOc+kzQRq2DCCSX93zjYobEo'
+    'FTfqZtfAk0GqWSVMVikGAwRHv+mrEfxnhxm361HtbHVtySdbWv3p6upAaG6fdqMwrLuyCgUWFiWTFYhM67ZgMYqW8Ob2leQEZJil'
+    '2+um2EIaEoYOnbn+amEQePdho7MFGjWtrous3/DfsLTovUFm5yRrS7Bv62vWlSltUWviokrSrJYpi983s2wsD7wAF9XgF0vDAGsn'
+    'vUy0X3fms+40mE0lptoxboyVk85BgRTuhNKx2IbVmyDcOLaXG0EH74dWKWw3TUcoZHIu0zsHL0h/2LLD2nOhqKYvketh9HWek7WN'
+    '4L1TT8+Qxl5iEuztqYjXB9IBrn1HZj8HGMhcZgdbybNmh7rowOeS+qdjPA2x3VCkmkcmYrqb5Xq3fRkTjHBFAVTP68WZRTHYOBYZ'
+    'jifn0abNf/P85ZdCqQVPtqGWi3yalxm3LT+4m5ws7RJmw3afEpB2y8ZWw0hJx1IDZW9UhDO49zXVQP/xSjAtfCL9Pcm4cZq4FdRW'
+    'sI6372jxlm27JsMlSjDu4t/k0x4Gk+glGHbxCfx6cPpxL+LOdgIGDMVbVTErJPTOmH9k8QdUSkv9uoMRYLqygq6VuGWYBX/ejevb'
+    'yDIX2QOF2kWOvAv2d7TH0dVruHCRlyltcLPEYe0Tos5teywJA5L7ZYJi+z/NysVI5JjHBdvGiIifLI2YMCJYg8hCuGy/ik57HNf7'
+    'BDErTz/qvSrpQfybvVb5H179M2DtwWVmhma/evbi8dOn9qUddKQWW+0gTC6+rTzhfI4bvpvFZJK/hXmySq/9UFz8ac+mJrvPP2v9'
+    '/rxlvvAUlo4cx8Qw72CQp/Fvdvd+AGr0aGh4ZBiNMCCjnzVM660wfhFQlb2VVtu8J9dfxeAdZqz4UQeZH6J+YiGMBhXYgRa0bleK'
+    'KnSZ3v9A/2aTvKc5k7uP1A+aJu9ZdJdiL5P1cvS5wA/8R3dg+HHvV0Hs1wq1N3JdS9Awsgk0cMPOyNNM37slq4KRp9HG9YFgCr6V'
+    '8tYL0WPEMRhwpGkM5eYu2oyAPtBTkSwzaT1Ba+tysscFTBCcDrnzAhkNx3aXvvGSkS4ofmhwccPxTIvkLCvsRnwciaUe7NKlA/Wx'
+    'OolcN4oGZ0aWj7uK4M4ruogXno92cFLd7USXUaUiol1m1N3VFnZM5YSl/HF03mCwVrcvKxrRzm7k6KsTN+gebh4BOZtzCZq16vzy'
+    'G6BJMYIyzUCXahXCW0jZnl1MaZ0y1pD89ZqNNBJuLaAW2uTtSLTIfw0exR7m7MzjGOWaRIbEuvcnlEmQ7N2I0USN/pYK7H3SO/mk'
+    'u/YQ+Lg8xRukyUs3UahQOz2OLLUtFAfhsK6zBXTUGRwpXMTZSO11CARwaDt3myqg6KZVuigyMtV+4O+9+9BpI+Ksbc7Zeb2BSm0R'
+    'xtOf2OMVlo/zsK0PRafdRRmyL8sRuJG1hnH4MLlvDEqHtVfbtc29ANwa71bS01IOMbO3vKu0/7oklCi5YGt93eqsyWoMChiAqHTM'
+    '5ELUgaatKfjQaAFxT0rVsbuE3sYXWerti/kRIkA3kiFBd8qa8HdM4ueBOjgvMXSnUUUUObuf22p2iuS6WmDECaMZOj1WndW4jtiC'
+    'xX1bNHpzLO6wf5MJpG3ea4vLpImTAYEfCY1S9ZabfvLwtO3581ROX/0pAF1vxRlgnh+uP6CeCx6OOF7pmId9cgK5VOcB3eKgC03V'
+    'gp7zprCWO8UGq455KH0NLF53XNTVyrDNyx/vqU/MSy0Hw8UMtz7FxGmed9yqvsRVnkQlHcCWUr75Dff9VoZbQCx3FE2grivxw7yh'
+    '3eHzWKPqzI6U+Vqe28XdEAQ1ML3s7KoQZShsHvRxrVLjDGnaCkDgY5jlVQTWFVpFvB1MEPJigLpxdkH1qsnZIi9Su2qyKhOWXt0h'
+    'G9YpbuB3a3hHaEktR5fjKVlh3RrMs6XuuAsztKGHV/tYhkgYHGJSKsPSVMoPkXYbfimJgGuSsVrD9WGScg34d80Tfe85n/fv/v2S'
+    'PldSYm3eZ6wbANEkAQ2OeG/D3M979/3nSf5cRyqH421RlL3Ws2ErJ6IrXB9SRCxqwAbAFbj5GDebgd/Ps0ezUlm0GcP2Cnji5+Ft'
+    '2wPBGzzICo/ImFeYDmNZgRmckjXCI9bSwtpPvNFmRF+Mk1Z0Nrr9oB115khR5rRThhaKHnm9NypeguZnmdJrhWv4cuh0fZm98R6Z'
+    'rhPIx0TfpqnGubvfr6O/1g5glwm5LyPZ0C8uQVAKcdseJcWkjjv1wYjwpTOajJMzfJiSlpf65DHE1iL3aBPtNE3KRVIQmQdMYNzS'
+    'll3xPk221IZ6iygbCzqjbxLtZPPxjk0OHqY7RoMOuWzk1sOlIPnKQXT5sWJhyGkxvDBkQH+4GeKJs64kOk2sphsHPVxj9vqDURTb'
+    'Wb3o3Dr0hd4zy+rcIIKG/tPS5GsHrKyw8iEZNp1r2SkZ75smvNsS96RnNWDVpQgg4aQQev39eSewSXQUGDOzFH7joXbb18cAejbR'
+    'enGaRDfdLt2uVUaUcmhiSmle251TfhaiftVtxPNNu9mJzFQfzoQ88pMGUS1hPAM3hAa083bDfpw5meMuqoo6RmZook/37igqR0Ma'
+    'v5O2LbRVuSmYith93FX34jA6ul4iAcbXHC1rz6kyJCGR2HPsjYrEszrNSLhrE4Q0J9HGvxBeHnklcV2zSKBl9AfptRg2nmpy2csl'
+    'ys9jxHUsAmdbueCiEicOICp7AwazBpIksNaYnAa04FidjmSQJC+X6aWB0SWR425CcWj8OHDMmZP4uMEl6ImdOtdHeqm+b7b2N7Hu'
+    '7PgEkA8oon6w853J2+lKN2r6gaYriXvIBjGXkxw7Tt0Ywt7q4QzkydqFPTwFTWfDBwssU8du2mrN25WWzAKtgmRJjfr6V8t+MnmG'
+    'aaSLBJLvMP2eD5xfkqV4taq22aMg6Oi4jYbazsBcl4EcTg58X2zgsoI3U7nHaDXuseOd/mC2Ifb1dgNFQmMexTfe8NBZ4qY1Op1b'
+    'MmC3zb4+/LxD8iiuYobSRX9J5H+eTWTponJ2gegTGH0NvNvNU71/Yi4lj4MG5qzwXVHxJs9714DWSeG7Jr2Kc5z5961Lba7STs06'
+    '52Nll6A4WZv8y1MZQemuLNx3LN/3eLpjuq+P1fS2jtjsQOkMZUIGxhQ/FeCASd/3TEynFEEB8ddBM39GMgeTskVhUvwtMTqndHvp'
+    '93gKn3TfKwWFZgWf0jeJhnR0yMCgPbDO+h/pE3Xq0kSjtzTQg9ZcM73Ep+yuz6czUHBm1uib1lezurSjNS635ua0MLhhrbNMIsyW'
+    '6W55+8WOtMlNl7OiE5ho8u8XJkndbtnZ3XBywQ+6mnZA4D9JdQ/yiag05BP+2lqOnOUmlx9+XHciMnZ/C4vhJin9DDU0RvfYJsAV'
+    'f8mDS7qvfpMtlWWHsOFdO9wJUYPyI6AItTguIb0DBWMHq7Tif6Bx+JJFyd1GpPcXueJ145HVCA1RKDwcJt8MBWnVTQ6OF+BXoVIP'
+    '1Isa4Cl2oPnYLzwfKzlryBPhHXHTBd9UxaclVOjJ2ugfn7ncPBJ4M335jD0ji07EowMUZBdMQlOu6B3KeNS+rD7G2PVuhtnbOaLt'
+    '9MQ7LiS03dKiR/wzW3qahkbS5EkGEvttmeAGTIcUztCaUKw+u0JD9yCv9cCYOTk3gmw3/LHUs6pXG3ElGIp4HDwBavI/Z0sBNRta'
+    'g5K0IXOkhr90uxTN99/4qRCaaAyMziPe0YDa++84OBqpVytEED0ch0i4V8301L20ycgTFL5sO5CCbztfSg4D5ZsHeJ+TDe4Ac9MG'
+    'dk2VR51gTwuabEkl+QDFQuevJtOK8qfwvoXsbTLm/fbNUD0T+chIMHnFpQWPkwQbFVOq2dsEF1/Uk6OXapqPQa6qFA/WxZNmM9xp'
+    'nzk5F7i85gFzGfOOccpQlKidloqf98bV+HlvnO3wwObcTRRzOPzLQABHc7t4H7xNmg8cl5lmQ/6mxu7I4/jZnM8Jq/sH80yD7xTU'
+    '05/3F9xzum57iLaIE/Jbpbni8MCaIKtKFzWfLG3Xs2VgV5rPYDFbKuNQsrw5OOJDzC/tmcCfXLTkDZ02f/TGUWL+u5tEdj+1gdS9'
+    'Gwop8jHMmY9UXRUFwnKWeyWz7ZHObGuDW3lA8bvEUzVi0LAyzr/Zayw9ZgPH6EA+D9Q9BoDnIxMyl+MARldJXdK9JcG9/zoS65LR'
+    '93Huv1HZh3PPDcvtbqzYn603KVO72/xr+zS8WTlFOhak9TiTzzF5tA1Elm5w/dGMjVmgK9Nl4W8/W9JbqNIi0e6jpYKgySzrc2e7'
+    '0oqjzLqcyUcsM3RzrgX8zMbzUTbJR/YU4RUn/HpP/IPkv87LVGdT4yLj/tcH+vBle+S5c1Qx/Hrx24NjNU0wQ19kxjlQmc4tR6nY'
+    'QSrvAIpD9YRuZJQz2PEaIX2ZQUNbguSs9KrGAZFz43fwEHl92h3dMDcl12DRZHLj1ku8Zgo3QE5LPAD4d8fPDrXRHA9+1/OO9qXj'
+    'nweYNgADI7u3GHM+gZvP5jFnQc9BTPjGCz4zfJLXDd6CDOzaAOvhUb8JODU4s8odV95pzmTW8NXNfOQQGkKKa/JJz0V+ydkDwMCY'
+    'ujRmCjQ5LeEVBd7elWUunUiHoGk1oVuniCs5Z546jgkTQHRWJxWeoIDuDg4D9LlOZHs8yh4PA40SXyuCWY41YBO8VOq7hi8eGeGX'
+    'LaOT7CUYdNIXjjIdFayH3PxwQ1XmBBEnOCzjR4rod/YE4hePn3+z/6L/9fGLfzraj/q2veULMjaO5lxrs2YnTue6GjxvEZHD3g5R'
+    'QzSoBnw1SJt3sCAfpELHOJK8oLSenAZ1ZmjaD26FlCVbUHYNHsJGLfCzqI0FZd+hzWBL8kM5LCvqdXYpSLZMbNNl8M7ia/l2gNu7'
+    '6Ps6upksMuIrQYU44c2EU5jgz2efypdPvuic0cWqz3FZnIz3lo6j7aDLNZt7Tc1zuW3UyV2l/ZSo0rgtWtk2Cc+vX0uG4OvXJqM7'
+    'xKR44jYlNg6mUYsBETsMQVuWM+e5kiPu7QLWKTd76saQI3r7d1+Mvvg82tXfBiQ+9n2CTXCBpJ523+ef/R2u0NDfzrvPV7z72xXv'
+    'vgi+u3WHSjrD984CikAeoWbUnqYcEz08kn3ML76ocMUR0zg3vJXouZzPlej8fZog+IZxUHFP6KQlsB1p4RFmCM4RHegMijeY4D3W'
+    's8kT9wAHYmvkGhRuzmDAe0jO+NZBXLwDd/mxTcygpvj8P4R1BdPWI74tSThNKCM74rQbbxMWh+oPcpsSLbzp88AJmnOdAt+GUpV0'
+    'Uzge4XqFMwKvrYICB5TkfHeRTvL7Z3WFXWWtPm80STKz7UFv0zNT+FkFSuBK77IyN77IRUtTc8Kslhkrbnsb5AFrU8ob8vCle/r6'
+    'YL9kp2rpYMDyZim79JYYfQdSu6g3Jzi3wBtOYqdST5A+j5uKentV633c0yeEalV8QGBEAz87li/PwZbIp1pFW3Xt6FHTwqG+yEx6'
+    'pDNmzUkSa+jTOf3eWsfLpBVLjPBigl2F/ipu0lnlO63euOOKd3v3juSbU1voR+vWhi9BOt0bf55m58n4Wn158OyYTCxkvYE+3Zdv'
+    'H0rwFrdLsKTfgLml4h34stOkib6C1QHGN/Z5WZ7gJJAJhkdX07hf8bUT9gYIER4HzPki47SpRDdKVhggQQ/NKdX6gEG+vgSRHDqj'
+    'fD4UtyGO3E7as4vNRQlu95AGdNcwNbWYV6vv7AkN/h2y1FzEVqJFlvEG+WiUzIdoD1h8gMTYI7z2gXMh8bYXnQC/AbwxaDS8PFcG'
+    '/Y+iIHvaA0dHCtSoI69B18rLv5Y6G56TfS+62jU2tJO1k5GlYSdtE7pS9g0AQCO9b100+Uo3gil9aQq7PZpESzSaO6v325LeCx1q'
+    'I/ODK738CMZ6VlTXlHkkboo50gKc/cGn6iwvE9rdLBKzf3w0dMAckTPPk7/rRcqt2c0YDLS5ycaGPsZ8QVjTuq5L8CBm/VhOaKJp'
+    'FxNm0EHsPVIT5HGKSgkudXK1tEeCd3KO0z67lIavoQ+8I/oqbzLbm7x9faPQTSu1yNihmxzT2Kq7JMCzOQP796esattrwCDCdIn6'
+    'dO0Ly9HtDjD1zpfPnr2gf/74xedDeBBCdckpkg/UswJ5zCe9nJIPQ5xcZnKPdnMpp/nzIiGNs74Kz0KDWYCvY7tIyMikA4NdZYa3'
+    '0ZmJQcV0PmydJU3V3rfuqkdySLSOpATuCV0UnpyBkdWjC2NlE7zMKS1YYJ515pXhPUfxTulrPlk5gsnxulvSGnQLlMjrZrkckb7B'
+    'YJpc00TamqL1vc79TeGZ29Q6s8cjb+q411zYujIIK290ipq++oy19QKDVm5J5kTiCroZi5s2RwEha7mWib4/jWwFNEY0K3knoQnr'
+    'rLs5EMuC48BR4KyZDVAS9jB2KTLZx8zwpSrjPdHufW0gfKeZ9nF4/6C2kmnfgL51i70C3wfZYO7V/toOeYva/XzEGkDyQsHOxdVf'
+    'GkQKLJk1ggedc+FM/GFkgkaBmIndaeOW3LPO+iqqep26A4k75kvWYC5x3lx4wRkdQwLMcsR7UWfh7TCRSyOUZNe8NxdoOrc7irQF'
+    'YbnNGUefHAytH4ZOLMTLA/Hlx8ZLXHRoUhsMGJG9G4fstw5YLAJCNjB50XtmHmRxtCQe5OneGM2ZquFXUAOtOIHWEsx7CyV7gXzQ'
+    'xnoXcBm739/Ve6C+IuaViLyVQl6XIC9M3x7jxCrAXdfKUsBwsJ7uJtBLEZ5ylOsm9VJe7J0d6hxZorXtzN50OJHQfLU4v6DbbFmB'
+    '8q2cePEgTdzIh+NkgXv4P7jl/DyTZAjspjkhRJ+0I9Mx3uCLlgYa1nqRgKs7p73g1Un63DlcJpdxAGrpm3xhLLwLdfPGgcT3DKmL'
+    'qrrUhjbOZ4fPXrCwTi+FwEgrfCq0A/bL0fp1QMGoBldl0sosagBx8T5i8sjXm8zM1PeymKXq5gZzR4CWWssbVt50BvMQZp8R/LjU'
+    'tSo29Za3Gda2TmhD1jAZaDvOSDfRXSyhtUbIcmLfi9ABzFoHqoYx8vjVrkmxs4wvd8wZS+8V1ffBEJ2ZF1VOTVrAsW1ovWbNJbMm'
+    'VMBKpN+yWlGMSW+uASNST5d+09GDHMhx5nNyZ9aBYYUgzC3yLcaAe9sDHk0yYgYdpWd3u1b9KKvx8DAOvjOMbbmRzd7DxseLgbI/'
+    'l5WCapbxt+4KksdUDHCQng3kArk27yw/7nmFQeb31zAHtR+wyGLJruhiIw4dbjAI2UyPyCltctrBZYgBowgGsvW42sRi/DrG1Ipu'
+    'hbrkXywn17hFT6kp0UXLh0cnDKXu8pZ8D1z8KgpvWdxbXrvHBC4LW/MeQSm+meMixU3OBx4CokEoPB6eElk2uchw3bV/kb6fMDoF'
+    'Z0+3cQdD0qIatCJNhjajNCuSchcD5zC0R/B92emIy9cVfjnnix3prrW0x+95Wz7eO57Ukvia0I73gQzdGC1Jioo3FN+UzHe0RXX2'
+    'u9EhNQGHcW01J2v5iZznu6du8J74If8mk4/ujc8p46Uc4g/ZP81N0Gl0uvYAfG7nLnPZZw1ixImC3dtoNG9XtOqbLfI0plMaHloG'
+    'd6rr9C+RaZXRZdiIp3+186zO34DuAQa0x0K0F+v0/n5omRI18yY5a7SHS/li5gXupoxDxhpJjWSImNLgcOnCLbMw1BPxLgltczVd'
+    'afe9mHvE8FIxvbPTuHjuZs7OJoqqs+/Vrj6QxH5v7NdwiknoUp11fRDFLasKUejSio3wwjvC18ZnQ8jQ2jaTkxYd6GZ7504T53Am'
+    'bWqSwmlGckzayrsV+JSeqhlI4Q2m3ACSE02yNMcUj7OFTCwBHDkeKluebbvu9urt2yCZ5dZCc5MnftxTfG2Pl9y7Kf2J9iJ96G+X'
+    'HS6z67659JHP1uazUPfslSXuRy44hGrmfkOT5cJ/t6PtbpYRH5w356NQb9zbDw++iugE5r76yH88enrw7T6/M4ert/kpduD+Dagu'
+    'jKxgFSc2AlPed0ldRbeby7KxXUyiKC4ZDbBG6o24y3/pZLRkV1DKObVHlyIV92M4uxlfx7Mwdfi8JRlioHtMl07M1vogn3Uy3qDL'
+    'RUoZbbpPHoPhYc56RNq8hpfzcXW83PRzRWeQz+XRyWdgGv29NzdsMBqkCvDkkbKyAzLBVEihgLchXjIoTNrakkyJNW1q2kr0Bs80'
+    'MdetOsYWz5QVmQRNZ9zdPMbS+ozPjl4cPDtkC+zFO7GEN/Ws05UeSwhqXb5AdQHCQsF3uhhO39frZp173db6oh/1blfP+a1ZRq9b'
+    '446SATpY5lw1NiRHjkUTutA5aHp2nQXWGXReJVtE0AGB7O+I42U6zqq39k4rtoMG1/AMfJrLmIH0pZ431dmWWn3p6GYcpFaAypjp'
+    'wcjUUjSkXvvkDs6lVsF8UayPiYpi+XBeOieLoTtFdye8SeqdIj+TCM9OejYsxpftXdUTA4PPgIgR8l0RNw4bocWAHukjAUrj9oC6'
+    'SspGU1hn8HnLd7IlRyjq51biJ5BTv6tib/dmr9+u0WIrrND13916t5wGKb2MeyEOwfhTMBTfTralnoyadqaowY+DWCqOW+sOvXZP'
+    'qLQfjMNaJuIWrqCjzFi0nXMAM3fcXsPvtYDc+t25qHI+0MvtGJGrs3sr7p4zrqvry8Lw8C68bMmXI/lrxIhz1CVKBFLBUFbeJ6E/'
+    'VJOK24rNpuxN54zb9S29YOHgAj0x4kqbVlpEcLdi+6zTDQUG+YY0qHBIN5LZYgbLCstIY7mhFRG/DQ1hd/gEKT18q4dtYyprsXfp'
+    '6ihCOnKAXrjkbPFER3VsoK9/HoS1XdCdCJ35jEjqxwPf10nkvl9atwq1j7MOn/ctPoF3MJ5DmeAc7ywN95edSu4ceejbMStI5Vgq'
+    'GF/iPL+7nSzZ9YK9w8I03M2TldZSw1h80nHvuK7W+Vy6eee80cC0F6SIDqy8E9+IZ7os2vJ+zvcOQb/3WdSd/Sj+aHR34fmjIVfQ'
+    '+VtxzdHgfR81k+rBx8jriLQXDVp/aHz4zoC7HiG/YWftceB8oCnv3ESriCaus2t1iDbbyoDWvWXt3eRthcxt1nkjeP45rRuLXcDA'
+    'WyZ5m6S2h5AOpnNEWI+RJpCCr8m8MQrTcNx7OMl9c+wconYOaG8jRhPvyjzs+2CwMnf6KpFDE2y0cSWt/Dt4QnlXS5Ks7kwxL13J'
+    '0owPPDcT5kpRvFN2u8OfnQx3/VkjnlJv/fkXIQndnEDBgWyJaeCi71YAbxQO3q3vQyeUpj/Wwt+jgNj6yBoFy5z9gg87cO8U7Aoh'
+    '0gWJ7oUpEI7UveNYcOCON0wvCekLIgHvpm3rvpd7J9yuhHIrNlFTAoWir82J1Bh5oWIMl0eml5rb0XeNvHJ05xjN8zboLA/pgJ1W'
+    'gKonu7dkrT6ETc1TCkj2KiRove+u7dByMDe3tbX1QP3041/gP7VPy3oAhX//tf+3tTUukqYx3fIPS+CnGI9wlrN5zRWMIlqLpXKH'
+    'vPufsxXlXg1MWquVLMLLOSCYSPzk6QGywDcvD+yuSvpCS+lkm4xG1tNrsmLiHExNS+v8cRbYzXu90I6fUCqmLemsvRtbhN+4tsnh'
+    't4fP/nBoa+kD1GeX5956serA33gJf1nNjVfzg11bm5QqOSG7HqGHSF+rC/eI3n4JCaKaEvzbL2MNPS5jfvvFXGJiMe83sIhzryyV'
+    '9522ltMULGq9lb0OWbsoewZPm4p+cZ17VVTn1EP4i9Nn3FM7OqAK3si5y9lYBCUmJo4m4dFJIph00hdds+ukoFAGhr9FGFdBFnwb'
+    'OilCWhUZ2r3Y+OErUPfUySQ6ueEKt6de6sTtK1Darmku0Hje9idGgmYXZigliY5Od2ogvPZ5R/iW9OsacFDGguPztjxoHbuD644w'
+    'jwInNKBr3B4TXFnlmD9fC9xZRZOdx53bUwjD6pzxiJ28Qj69WtoU5xBL7qpfoxcFQHrOWHPuR7ZqvIOJVLr5vJxUcfR8UeJGWGnC'
+    'GT5pCj+coYzJK3gUPV9e/QT0MFo5Jydgztkm6Crr1mqBkw+z6zwvkulZmuyqkX0fO9LfXUGw5Ub1lQZloLTerwbVCg3ttkH5711Y'
+    '/YCa6MLvLo/48IN3QbqfNS32wxqoH9Qzy7vvBr5D3Xe2LGyAodHAm6ERCL57VOpum9gQh5Vd7yxDtUamle26ERfp5dP2KLczILvo'
+    'urORu/TVkT2QKi2FtEjgCaouK+aoFAweD+OkHjog7rht8bAyaNl14V1f+Xf3A0qV2NFh6CIiHUhPsdpqayqTtee+dvImaG5qZ+3t'
+    'ilEJX49p7jraP/zq4PAbL5vP2CJuSh+NoFGOxg6nw3IxNImJ1r9OCUajLcE9VJ1d0mEqR6uNXt+zb9BJweMpVYw5W2bjPH7sebx7'
+    'ndRP03UNvL+BMPrqowtnM1XSTjvGzwqa+ixoujHiJX8cNfNsKM/CnI0f3mPuQwieT4pZCOCmHXlHGmMCh3+CXAdYNxxBuHBOyF6b'
+    'pY6/PTg62v8qUAcZ8sTpxuldKmezkWH51cIq4sjIb3K6tYvgXhihLgm8wzKO9ekXv266BkM3k8O0SJaTtU3JEnW6GjrYmyw1/mMs'
+    'uZVVzIFa3hs3lQOM1TRDQFk5via2dX7m7HIOdR7tKnrizSg0yqSKLRBK3G0T9uWTJ/vHx6dtVnZXKjtt2VuuTzC0T7jSF8DSS07h'
+    'i+J13IaROl0iE84RmO5nCexw4Eo3aK/5CpdzWrVm+A1WvdXRRHsmMm9zR60RiCzipxt93aQdHJRU3Yg84rNT9mH0Ek77iHYLDNXH'
+    'c728TLotzVO5wXc8zrq65P9rkP+wGmTVCD5/eXgIZkWr/AajF6oYjH37w8lk8B0/dPP8lQn2PvfpT85HTXb8zy7sd7IM3ebFSHxZ'
+    '6o2teq8C+eneJZ76M8nLpBhpIsdhFcpq16A8JFFsVipqCrm2oH39+OBpm029MXaQ2WBgl5d2MF0H+U7cvQFntycb0lxd0nVZwglL'
+    'ID8Yy+nXDVu+HYF1oVLFrlg9oEMweY6ci+WMp5M08xyPtFqUj8w8LHd90iFb+vyWoe1NwDBP0Xymg7m4S2SLaxKh71VduhlwfsT9'
+    '/wJQSwMEFAAAAAgADSGGXYSpyyzLCQAAzyIAABwAAABuZXhpcy1jb3JlL25leGlzL3JlcG9ydGVyLnB5zVrNbuPIEb7zKRodBCIz'
+    'Wq49A+xBAyVwbI1HGVsyZBuTgdcgaKlpM6ZIhU16VhAEDBaLPe1hkTWSIJhDHiAvECBP4ydJVf/wt2XZyWFXY4xIdnVVddVX1VVN'
+    'UUqtmH0TcjdliyTNWGo93H964p91cuNzRl6Sh0/3ZJxnizwjQZLO/Qz4uJZ1kiazfMo4ucnnfvxFyvyZfxUxIkVxEqTJnByE/nWc'
+    '8JBPxNMugW8/TE8iP+5afjxT9xPG8yhzyfskveUohVwl2Q3ZPxoSexH5YUwy9k3mEJxxeA4PeZbm0yxP2YzMwmnmgD6kKYy8qEgr'
+    'bqQooJafh/tvy+u//sfCJz883UgP9z+KKd8Sok3sLpbywcP3P5IP43OyNxmQt4PJQBDem3j8awPvvxeq1fSEm8+SBC3UI2SRhnFm'
+    'FwqgrWzHqdIrsWi8XkVVn3toPttBou//Qv5wOh6Ji8Ozd2TqpzNuUcCQJXzpeUGOJvc8Es6Fgf04TjI/C5OYK5psuQjjaz0+XuCY'
+    'H6lBCcWZ9pKmamHkTRjPgEt1UpRcX7NUz7hmmSefdAl8wxrSKjEgJo5L6hIEVaJUPK3TKGxUqPj0hs19TXXK7lgaZkvLAqmkX9HD'
+    '9rzYn4NpHMv6FTlj6TyEdZNpEiV5Cl8ziBN7FnKMkBnx8yyBOAqnfhQtyccbFhMwJPFJli0dSwnjS25556cDb398NJ6ANHjg8myW'
+    '5JkLjIDUBmEzFhBvaqOEHoGo6IpIEZcO+eK3+N0TQAgDIaPk2CvwkTJwqwwxq3If0K93Xr26WCHv9XyFw2vxZGcOkJgMDpC2TyJ/'
+    'fjUD1XuoB321+3qXghKO9WFwdDR+3yZ4pQkOJ4PByMDhpSbY/7A3Mon4ShMcDI9NOryEUfgAwe/HRwcGgt2CAL2lQmM4BRiTBeCG'
+    'KzeT5+SBn/PPsrzhPkRun6yEAzVO3f3J8Gy4v3fUI/Th899otz76fm8yGo4OISHQh3/8szk6HL0Z9wQ+6MN3/4bRNYjRWNwoB2Cx'
+    'UYpExEYx6G4hxZpGPudkorKUBKoAuhfGYeZ5dgFdzqKgW9wVqaXXSioFDSYHKa9ITxdlhrgUaBklMetWwgOzQs8wQ+aLy9oMp1dT'
+    'rpLu+qV+dRJUSd72hXr1USlejsprSxAUwD2DwCSJ3KBt2BCcXzpurcKhYqfCVdZzlfCTj0VEn1yU25i2iHcDtQbkXKdrGAvk5sE9'
+    'zqborCrVZXEF2bAwfa/GRch1/cWCxTNbskSikp3TYqIAso2NJDMxMhAHSZLhEp1mlqZfx9T9UxLGtpjllMbUZjHbMwpj1rYnJkib'
+    'gk8o+Q35aqdhUTlKyGjwx+GpqANPlzxjlbJOBSltTITEbAcwcT+JIrlcUMbPcgjMVT0q3GlB4kmSdZPZZh1Lf2LJyNIU/odacbME'
+    'QcLrnhKG0caXKcquEQj+9cVIURcr8e1CGWB3lFs7zpp8SaoDUz9j10m67DgE5nTy+DZOPsad9SUkZYOc6tQ549y/ZmpmuQ4S+CHU'
+    'ER0w1SP4EAur4qMVGmakqEqhYUU9uW48HQKP+BM9sqIne5Oz4d4RbLz0fPRuNH4/outea/lqDTYuAip25Q1EYEK0ArKx8O/ABKLf'
+    'YHfhjMVT9tpgTv2hXOIWIiSCvgJwiysMciy/GKh5FYX8hs3cqj0bNgV1RMGC2jx8/gk1CjnPGbYrObQlGB1KSpQk0MVIWUvgabWD'
+    'EGqreCWA3XmjDQvQoXVEBwY0b/ADFC+4QYg6QIAncHUZAyb/Ha2vC+vSFMnFft6iR8XqExZT3IH6BPuMAHwcB9LoEJG7OzuVFRar'
+    '1BFlDKWVUMAWWr8gHfj3ggRuFmYRAyPUpjjPYK3TDggAk7EMILJurPx/Y1cuuL8CU6x/DdAI+W0fxOC3e+dHOVub8feCCCbYVSG5'
+    'KBw8X0TImmIANR4SFkHbTZtQfETxqp46+FC1dmolj8SI+ARU6tJfdVSTAmlGKlncSwU70PTnflTPQYIFpmIVk4jfwNV37XjfsIxi'
+    'AiRSddkSU5tKq0G2PRHWNvTtSVDUZ0la3kD/5bH5AjuwnjFfUEPIy21MFo4Ea80ederhHnZBB7ZAo7E4n7MUrG2XQnGMd8luQ+bG'
+    'bnUCyDRGPbZumLiBn4Av6fcFsft2ePhWercdDPhRLZ1x7vHgYHh+LGeLRPmcSBM5Af0PPrBDB3OCizvpSsgReWFdZI3OBaaLQgMZ'
+    'fDjlsvN48tB6y8zwZDQqLYp84ljGCZQ+Zy9uFIPbQWgqMp8MN9mo8BbiynJJsldf7U0+dTGDMGVr8Dk9fTc8ORkc0LYZRVbvF5v3'
+    'w6efGjkYMbJxmtpkYYuljpKcT6dQCEloAXZt0cs+Ai+BJmQHAEpdnWpbWEhd2TQ9GQgrPeOit/ty57KVkgRPUb5tYYmLKFiKCRWO'
+    '29FV7ztcP4q85LaZimqzi8plL4pEDHBIBvNFxCCdu4COK+g2SJYQLACCZa0MajtLFp+IMW1cM5YknV2BnFJeDjzRRm8kMVl1upAU'
+    'RDDJ+U7L/vw2hLlP0EwRGlRTI1t0U9BG9U7VhKp+iklbQSOuThkTlSieZAIbdZ5pO9BGdORmjKefz671Zf9oziut6c9pCrXeR8k1'
+    'r+r7nL7NaRxhnJbH+fogA4/5vxQH0j/feUZpT31QXtgT70qD4iG5vp4I43Lik8ZLCsLzMBMtC4JSHLVziDc/wtNcwGrBAUb1+Tu4'
+    'KoaeXpypx/p4e+kaBSuvrmpOoDyfz/10SXvN8yhXjTSPUahqXGCG/UgfuLGOxHc0W3tC3EH2x8cnR4OzQRM3VIsADS5qhzrSB+CA'
+    'bc3RZYNjSwFgvU3HzSzkKQKwAM9JSDx22tBcHdZyVJ5AVo6X5GuYBqlMV4K4doTUJF63m/wSrl0S9PQrFQN0N6BGLkHpCTnfVU9a'
+    'rmLRrKBCOvGkQSUKuBqVeNKgkgVWSaZbuG5TNdmmasKycZXVSctvunWTE6rda9PcUE1WtCTV5q7lmUrHBnMaPVyLGnbbOUbybOMU'
+    'jHp6LHoq8MldyD6+huKvfFVE9AsrXp59uLQhSHdLGptl79WElikiDB1jY5bWRiyAFh0hNXaIVHaI1IzTEvVFTkWVL/DR5eY+zFgA'
+    'X1w24Vzf0FatZEX9Et/cNTlNUFWAy02YFUQV3HIjZAVVBVx8I64kJftzHkKkY45y9Y2BLlEvIwSdvjHQicpdL6JSxtdJ160mnhcJ'
+    'tmw/K0evrV7mec58pJ/5v9yZbvamaiSAqmgqTGYVBYhkJa8NRCK1C5uqAv5Ru6fPMfumnqxp+qJ42k/iOxaH8sBE/BTgF/0CqASO'
+    '/NlCgRh8h1Z5/1MMFr9n+C9QSwMEFAAAAAgAaiCGXfE1m5lhDAAAnS4AABoAAABuZXhpcy1jb3JlL25leGlzL3NjaGVtYS5wed1a'
+    'XXIbxxF+xymmoAcBKRKSVXESo4qpUCQoISYBmSAju1Ku1WB3Fhhzf5CZXUBI6UF3iM+QK+Q9R9FJ0t3zs7v4ISVLFhWzXBZ2t6e3'
+    'Z6b76697tt1utzLxWuqeDuci5a13P7+987/Wi3XEs0KGbPmEpXkkEs3iXLEJqWDLr3qt1kSEhcwzzTrLr7p9xlJR8IgXnP33P0wX'
+    'ueIzgT9vhMpEgr+meV7gvzKTheJprPFiwcMbkNStUxELpUQE6p6gukwUq1zdkDahljIUJD9blKSrULE+1Blf6Hle6BYM13KWMVUm'
+    'oOu9pvg7NlgKtWbtRC5Fm8VSJBELuVJS6H6LwZ94vYA5gkn09+7tz2zJk1KwWOUp03wJT5wFrAOrg4qsiIxZlldP16LoksqwhDlm'
+    'BdtUGeZJYt6l5GxewOAVyWsBNspiXcnP8xWb8gjfkEqd8gK2BCzsnFwOr4Ynx+fsEXt5fDkajp7Br+HobGxfnGexjEQWirqiUKiC'
+    'y4wVczBhLkLYLCY1aHvcewxC/2Jf9R6b8UrqG+b/cDzdScC+hOUxadDlDHaSJiEWXCrQcz5+CWZcDE6H1xfw4/nw2XOrjyQCTj5E'
+    '+hI+BVWJvBGsrYTMdMGTJDDu0z5go/EV40zPRZLAZNKUZ1GvxXb8XYEl9v0im8kMr3SeLMF/6BWaFTnc4l6NZrwAxwF3T0UP3OL6'
+    'eniqGS78ejUXSpB1kUAXZBlPQU/nEVw+0tH3XcbheYay5PMiQgUpD+fw3kBGuJg8A4+H4IGtgqnCa3EbCgn+plieJWtSb1SUGtaO'
+    'wxC2UDLl4Jw3Yt1rtSGEW+R0QRCXRalEEDCZLnJVgPYsL0iztjIQgwKn4iTc9QHD//8zz4SRE1mZOpkB/DZ3i/VCZjN3f7wwNptn'
+    'CwcK9ulTrsUFgsMBO8PoMVIGbGBtF2DWVCbovXbAyfhyEPxtcDkZjkcHbHLyfHBx7K5brdYDZkKTzBHKzIq9TzB/mf+1WmHCtWYT'
+    'G8QdXagDmlzXAIyP2SPWDkFChjxpw/0HTK8hjlKAI9xeQk4a4CIbB6y4ymCrUB4GRGKmeATuMy2NvKYBCAAUFTAAvbBtg+QBOL8G'
+    'xIbNfNR0z5az+hLie8tijGejLclXbadL81hgVPHFAvyZl0WO2mAyyZpG2fiHUamIZJmaOWZCQOyBzyuDTtYEGoFAYd4zBzxsMzdJ'
+    'sKcEyFiaoOTJiq81xFtW1gx/CrNHt9wy/npwNjRKSxHLtpnQ4NnxyQ80ITHj4drcvR59Oxq/HJFodgNgnLW9+hMD1WDpQKlcnUB4'
+    'zXK1Y3PH5+eDkytw7WBweTm+pE32YwOBg83bXgwuL4YTDAKUWQgFwK43ZK6GF4Px9RUKYBjnZdG2b7m4OB6dBgCPwdn4enRqXkPA'
+    'FoDvBHFeZpGRdQF3fD48Pb6yrzOsIIA0JCO+adn1aPD9C5jE4NQshcuIgcwKAGaeOOE9izMEz+p4mLALE9oV6+9bSpt8Q0HoEwAk'
+    'iT7Aq6L7gL8aCAPdQKN2vXsCiFhqeufW2wFMj6NIkg9pkqM8AEkIHNjuT64Op8BLML+DBMhZqtNDJDbZ1O9jzGUioj7GXAL2nPFE'
+    'i00ZWqS+R9O/71ilH2HsCLHZzeaFIUbflZCGcD7b7jwcTa6Owcdob/yFMZD8CYACntifW45tf5r7310PLn8Izo6HVl39ul2H5hPE'
+    'dcWnibCMaaUg6iGE7x1tb4XgyuxdDmGwFSaC2XrNNMAqzM9isCFoK1nMAW+SiuYifIGHIC2mZAd8yIIXhJ5jIIsEEBzUAV/GJw9d'
+    'AD3EMcAkKGPyDTJpeM1DyxUfsqYssUzrXEby5VxkDbqJGbjQyDoPKhJ7dOTZZ2cKa5AgNSL/7vYaC+FG9A28e68F//uR4JP8lFzc'
+    '6LOCt0k6HmtFJw1ai5LuTg8z1gZjpUFxknPHm80Q4KYmLdTIqueq/UryskFdcSTe6UEq22ai/T2ToPeI3qy3g5uarf3LQuUQB4VB'
+    'r0jELIf0KZK4yw7/TOjQ93RVCSBxGcOnvfr+0A27qPu0OtJ/h26kDaQuv6mH74Xz3nuPzE8a3m5auyHfpTihNG0xZg7ndk0OijeJ'
+    'v1bCdek6fzU+CnUEpkNuY8Bz7yPDiDuwY7xMIAtzzCrro4Sn04j3vWAPuEXH8fJeWYRdUx7Nc11greHcuGaEjdIIQlxJYHvGyh0S'
+    'XEEZUoBzQcGwW+IBGzYqk+1yBKuRWi3COkjXkHGtWZiAyY/COc+g0Je2vq1Kn/4Ou2uOOLEdgnt3oU/tii+4KiSu525fLEu3NFt4'
+    'WYNLyCaFk9wvFWtDjfbqMq8B4Hpd/B54PjVN4N9lDEj67u2/zY4BPywWuUQY3/8qkrIpgZhOHU4rzgPhEKET9feKWYuuVIlBYtUy'
+    'lbOOZWE8LrAgUFzPu54MWW8xS7qT59nlfQCJpDDayZmna9PbMEMCSnedLosBvpHhwUJDWl9h/gQxq8E1rzwZZIpLqsyzipVSmBQi'
+    'wXYCvODENk+K3Cm5kQvHC6CeLuZSOxrJsPxXAqyDEneOgyCGIJ7jGCV5ZjWIdAEJ0ltKXTjGZxyzD9AA6mD4jG8pBxTZoMMqiPlU'
+    'SSTbQFJkFsED08SjzoZhbybxKyiY+huOuxfBmmIm6qcfqwDKMXCZX6jAzyHwXlpjqXchcY0Z+hzq2MqRZyWuUj+o0ZKjx71vvjmo'
+    'Ei+QiiPHLA6atOKoTaYFaGW7Wze5ipgvz2YlKqsDtfKGA+7wqakYP6PZX+8y23QWNi1H2EJjq3TzrelC33uW+BUSjpnaMPX4uKPA'
+    'GUMusKwV0MC25CUOIeSQUCzwJRSytI3UpxdLs/K+5EWkrKpw27bfTBm1jAEAJ8CQWyT8OcAtMmgLEP9IqABQk1rzUADpwgnucTiQ'
+    'qJApiKFCN8VcYJLqra8L9mfE+vRKqut21P3WmB1PBA837jb38H3SmzMIVm8JK5I7JNfUieaus4G7ag2h7hwkG4T+6sDEaLP8lU0F'
+    'PBWUySq9K+B+sAgqj8pQ2FThn9pt2HS+99kTr8OkY9/JcZ02Sp/CHoe8YWVm+/d4gcRIwuzfMOqRQb5Egcp33zDqtdia0+gIjOvu'
+    '3UpODcXAuNkeueaefzbM+9P7Q/VGUeqw2kf9/5XVYRphe2L3ZniSZrsvCk8O8d0HVPUa0iWiOvxjS/g3Bf7NFOA63vvBg1bVefhn'
+    'c4Q/vn/KrvlChfneHyz2BwuAAmo4fZFTKBdY1u+y36YwU67t8Wlw6nYiU3D7NsBYe6bKKf0wmSs6RLV0w59I1DS7dL0FpnWhekfN'
+    'tNOOsHdWz3wRlZPOn8y8j/x1z7WP0Vg6TVlqdk7nJuzpcDyph9zQn/Lfe5h8ukCz6c5NbS/fqiZP3IPSceUWFWLBE63zUFISphYz'
+    '+oIBQ8+8zGXQJGD+5l08zAreTcc+hLfg3QwbR8ldydVKmZMW7502eVOqtzG9kdKxLsKYbSiZ8ydf/+GWl7li+S6jvNweszaE7nqt'
+    '305DNT6QotqXBpVTfNj4ih/9YhUOXtED87IIiJlHH860P4apb2xFnQxWHuL25JCaO3WPCXOlygXK+EU4rPsTafN8eyOCb6Pcexhv'
+    'Q8GnYr1IXRJRiAbR9bajls+fAD+gWzAtZRIFvqzz2Q+qFurFgYccus8cLDDORGE+PNJlqk3rGZga1iGreU5njK50M7zQiv4K87ef'
+    'VmxO//HHT/8WMKrlS3ve+5tIl7WMeWL3205vK1nWDjlcaquOXm6D3EW+83yyJvOAvXrly59Xr2BMis1TqhnypDpufXT8Ysga3yv1'
+    '2EisGH6/Aqa4hi4gIwzCM5F/4Jl8YD8NyLEtXGa6DAF2dVwm5rH7dCcV8NgewbsS2ldk3nRMrg3ba6/ob38KAJJb9xw3qw3f/Oxg'
+    'e4HOyqTeScCjZaz5/VeZvWjKOlpg+BQmGLs+SOmzQanZXyf48Vbjo4U7YNXQjSl+RALRc99YdnsLkVDH+rDNABsufRf412L8EstQ'
+    '4zdRHpYpJrV7j9QPieYRno2ar1H2fUZx4nKY/1Z4Y8b2U4gJbBWHFRJ9k/tFj044gqhMF8FPOs86MsMPJY+emPx5DtzCHZxVZthB'
+    '9uslYQYqvqIf3YZh7sMNUNI4LmZ7968h5lgKnQ2hIfUzKbZfSV2sW2PkNJda34/doqMmVj9woT9f+5vLfSq8mGMjvvfapDJ7FTTF'
+    'uvUusKazm1rk7zejIdZt/Q9QSwMEFAAAAAgAcSCGXd+wO0DCFAAAfEgAABwAAABuZXhpcy1jb3JlL25leGlzL3NuYXBzaG90LnB5'
+    '3VzrbtxGlv7fT1GhVwv2TIuWnCDxKNuzI0QOoh1HNixnJoEgcKrJ6m5GbJLDInWJVov5tQ+wmCfMk8w5p668tC6zXhjehmF3k1XF'
+    'U+dW37nQQRBMCnGdyUgWvJLrspn8+ve/PfLP5O2aS8E+Z7/+7e/sVM9nG17wldiIookmk0N3PZOMs4JvRDpjTbYRsuGbSqTsBB9/'
+    '2vBGMMkv4UJTsjSTF9HkuGG8kFeilgcsuFrzBq7D7TUMvJGN2LC8LC9Ynl0IBveaNTyhKrMCHlXQE/49mExOm7IGcljOb8q2OZgw'
+    'dlLWG56zTZkKxn797/9h//U8ysuE58/lmtfiObHjuWGHfA5T3omkvBT1DcMPThkMguthWbN/OXn14/FpfHpy+Pb0uzfv46Pjd9PJ'
+    '5NssF7hxtsRHExG3lgN38W1zUwn4J0vvop9lWcBtEa0i9mLvxZd7L/e+jPe/+HzvxYt4UZZNXF7EfH/xQg2cWObiEhIX1oOY+qBg'
+    'Gn4hCsbbpoRnZ7DP/IbxZSNqEIdsk0RIuWxzmgjzq1rEbZWiNDrzFwKIBz6DeH+GjVY8uUC26qFhWTVZWfB8xlop6t2kLJZZDaKe'
+    'wpKgEC0wfECSuK7yLMkaoGdxQ2LFuZqGWlQ8q3s03DDiO8saKfKlpamq8pusWIGy3DA1bxKAXk+WdblhcbxsmxZWjFm2qcoadaoo'
+    'Qd2AXjmZ6GvETv29lOZbLcw30LZqCWI0v9s2S9X6sH+e5FxKIc0D7CU7QqC4vdv0W5nBL2Uh1LiKN+s8W5hhb+GnugHCxe3p6280'
+    'q/X+lPXm5WoFEtVDVqKJ1RV/jEzWYsPNGGd2/pik3AAZ2SLLs+bGDL3keYZEx2qFGExBZqh+8Aw2954WxjHqeRyD0j9jykk4B5Bm'
+    'tUjAHG/Y413Mx/0zmaRiyUAXZZlfwvb1TmLYSThlu78nGaHVgcUWl8CKUkbwJavLIgKuhMHQHQRTGp4tcYaaip9agI4WtF4IN9Sg'
+    '2riduboR9N2OW8wMjSpwYeB5cVwjgUhepEgVJzsPe8NmeOvP8Zs/TgeUmJGTHnXRutwIWPc5C5TXDPAreU76RhSqa5bKCWrDH4Wo'
+    'lO8WOagB+HnUd8YveZbzRS7Q7RPVqOropUDJZmzRgt6UDAyWJbVAZX1m9SgDi7tag1FqPcWJdAiAa29zEU18vgMPt8hx4sa9/+nt'
+    'q1MYeRtoNxrMWOA8Iv5SzsxcV94muJt8f/ijFfMpgyX294Bvz9gF7hoOp00p9QkFC9x8zco8BfcPjN2UeOSBs5TNJD785v3xn145'
+    'fTk+Oj2A7SbNmWzqGXCOvpyfI4l3kzEb24iGo/v5ZEyMrOwPzmPS33Y/38N2lGqCQ3+drdbNlcC/3T7hBAAEoLTGahy7ypo1HPcA'
+    'EHiKd+CAy9l/nL45ifBgIJtJD4zGM+ApXcND9KB3TWldGsOxbR033ViDRNHZHXiDAbY0dXnQWeBC1IXIu9dQ882DyM2r2ehrYhgT'
+    'xyGeb+Rh4KezTdjZHO1nGTmyIhixRKrCYOen3Z3N7k7Kdr472PleOwfPfsNlwNjZLS2QpWcHL8/vzhGKyDv4m64SB/Zf4IXAzjaf'
+    'ZaAGqR3ZOYYRd/DAMZXEY/NTUseuavb0kbBtbVWS/j0F1DojVZuRKs7I6abg5hDSGp2MlJCPhMxWBTo0hdfws8te8WRthyJSBlBA'
+    'gkYk1fCsAB+B6quYGbqzexrZNf4sut6m65JworR+B5Fy3eKqHVzoFrPSOz4C2A4gC34AEvjhB/yNiAywKzpt3GlS5rBtAAS7y1oI'
+    't8YGNgWUx4DZ4XkSPDY+D1BSsSxhgwD7cKFCwDGDyI/ucdiDJoMgnLOLrMgabRgzByUOLBw6Q0NCz3gCvPPOs2eA3sntE624SgZw'
+    '5hdBBCGEJUqu1oiRdexSI721+GsLrBJp1FlqVx0i6FTWAsFnLkvwBUVZA/EF06c/Rj8Mz886gyhDELMyuRapt5bC4OqsMkgrRHcm'
+    'riEsgGsaFNvgA88kMHZeTR1JZIHADQMRLGOmiAoc4oIN4RmKvGEih6Bt22HYXzjaXOANjJbme+VXe3szprCDnL+vW9B7OrPhqKSf'
+    'vfmxFAlCb83q2NKDp64V7dZB1gki2U6ioBjvQDgZcr9g5RWqMbjD3Nsuiho22NRwdkK0gNgCYgYaW9sjgDwqqFDH0ZFyzt32c5Bd'
+    '4/FFXCeiAhB++qquQVagsnClu0TNM2DwW1FvMolmQSPB935DgQc8QVZApjN3R/ateezdAbuFdcGlMgLn8N0+AuSKy1gKM6nxKJDj'
+    'X5Q3mzwrLsLp46izFk+wTOsL7zH2wCPRO1+AJOQbHEUxxEXsMwLCAIAF/Hry8wdKqySsrQFUBbWPQsUt1AxkCsQka9Dg0IyeMVLl'
+    'DylVq20jYq3sJDkiV88lvEdsA44IvXStIrRdtXsHbdK2RudjPZVxaBTQMll6y1k4XdXZJYbphJgAc8KBIoGDyoOTG2qrVa2gEpgK'
+    '4VQd5DlXs6SwH3WjcHq2ystFGPyG0hFBT9IDOdAqcA7F2shwtYGBeToV0gBQZZykY5lCa2hHwweTzQdn2Cca9Zx31XM6JLKjNPg0'
+    'VJgvfYV5pNLgB0Lj6IrXBTA3DL4p2zzV9otez8nI6s0OKMmODGZMPRjW9J2li8WN3ybmqGNR4Uo8CLa5zZ/R82DWBEAIopXiAtNx'
+    'BZzdtVi1OQfTQDFrhb10+EUBiPt9p9X4+JPwouHT3OhAsDCwu+Mt/u9xEykf+a+gZ3tfffXPu0w64eQ6q3wxgt8hDNcWki/FY73m'
+    'fUb6fyA/Qra3+LQHxDawftyq7xaUt3giC70Dj+yA6DlQBEUmvPGo+HDn3SNOuYeI8HXnqae9pyObFkKDhWB74Or6T7UeqKohdEka'
+    '7XFQfDHG0nD6jfuct2o8JputqCnbCfEH+j2VweE6cQtqyEFLEzrMWsqpNh2nox9onIvzh8B5fc+xCAKbZC0waD6r1Pl1z+E1dgqg'
+    'ukVYaohqWeVZEwYxOOb96dnu/nmUl1cCHQacJ/rJ575wclGEmoApqsj+mGSwNHBSNt+WbZH2LEQzmpF4gFFoZ5tFtmrLVjpe3upH'
+    '+5rR40z3pNAkne2duwkQcyFDm9oipEiHB3A82lFj6alIiga0grd5E8IqlKOCORFPPXFY3akhJuZSPFp33qnxvu5orqB6KOSCuH5E'
+    'd0SRyn9ecR7HEE2LwEVHmYM5YFiqY7NukheTdVXDDoEHy4TXIwTqxTw9EekQeowSVZWVEhUFyko4LmvDLz/ZZM0gd2PUDsuKRucw'
+    'aXLgFT+0GqrUHwgcRGlyvKSTw0yk1k37/S0CZYkOzqtkUiqjc7Y5IP2OsnGSHL2/PHkoypBTGdTMjkafCsK3hDN1oLJuHnvM3fyJ'
+    '560wfua4IBtwZCom3Np1P6vvopE8YOcD7mpdlrA0OfXbLgn24MCPMUDMjmP5LMK/vgin0VpcYy7SDizKK/1tblOuEVwMTbksapvE'
+    'Ay6mkgrDYVQnH7qz2Unjne92vt859fzj0tRjYcYy6JRi7d7Nd1OUdWygGEiTZ9Mvz+2ifjx3KmqdbMJAxHgcU7esWkoKmcrlFm2R'
+    'Zg1yXahcER73eZy2mypG0sKsSAEszF+4HTpN1IOtt6MJbk2PjQJTUBwQqYoiRvNq29HiM3aCpf33ZhU82NQBDvAtbymWoKQ1eW7g'
+    'RpXzRCgjoMJqd7GFkJg5w7uYsMwKE94i0gJ3j5ORGzeYKqVsKcUn1BYQddbCUoAt30ZDIsNR/aZ8V3AFh70okhID43nQNsvdlwEl'
+    'H+c2kzA6u6rFMrueL4Po1qjFXQQzZbvE60HUbCpciFLE8295LsUUXYaVwdCVd8Vj0n32KuG0kUhDRksVxbqRRFEZTkdj2s6joqs6'
+    'a8SotgzHLkHI67FgB0iQN0UyQoHnHJTUKb3KdYtHw1cEiBshu+aDd8U1T3TM0GBjyFWW5wMVSkqw8ctMZguQPDvExCXmShBJbXiO'
+    'zRjwANojncWUiNZG6ad98XMvpOrKpssCvY15T4AR7jNuxHUT9hWsO/8hS6blu1OchfQoUwmC7uCBXpGZ91hpjjgyRxtrgs+pKXNe'
+    'C2vGujFHthXmswm9PyInlPOVVNXzN/G7ozcnr39i/4ltBbwBBFbKGQveYA331Tfv37z7CQxnRGldQL1M1VJlJQov40cPGVHgMYI0'
+    'F5Xe+isP5y/BNeX59jWSHA7He9b43yWRiMKxHIhNIjkGUCLpXrIBU/TUYStEvZd1PVVvC4rTdRwzLBU8kRX3sEOV0wEKYRtLp/xG'
+    'dkiVYHQZhjv3Q5vBTno8RCIwAg9dNE3IDddm7GxHngP/jf/3cKbn9rCMDdrqo8DueZSlcw1DusTiOnO7Yveeqw3PAQ9175li7Vwj'
+    'CV1Gt0Xc7mhVz+6PpavZosUTuTteVYb1ePUDOAQ/8xwcqklqgGyDtrgA2oqeCJDJc+K0vTz18dRbrFlidtzLh4PSYnmM5dkma3oh'
+    'MNU4QxsgARfl3MK6LoSGIN7v6FBFMhUhmTV1FR350IuaXpdwaH30gOcDRk1/QBFmCWx1XaYjyWcXM7vovdOp4NXoKJ9l7JG6N3aT'
+    'Na/h/AapAfbnqUgy7Mi0tnp8FPVCHQpwJKlSAceaMQn1bJ3+q0WEbR6U3wjr4Gxv93d8d3m4++357cu7wKYbRtNzXlzkjPn4yGbE'
+    'CG7kN+xlh2C7DTnstdBPM0kiF4xin8DWBIg97DucJPXywsnFDWU9tjK1x79PJ2VWUPswEfDYZNlJ6QVOeEMBfuSqsfTP+rXKTmbu'
+    '9+OJuU6kfDjMuwE/vfWpk+HBSNlsjd2eVZFpCFYM1rfOOxGzRmQuY/e4DF8X5LlT6rVuhjKjvTJTL3yo+ZXJ/D8Gpw6AgO3OmlNj'
+    'bYQ6L0NYdaraIs19ePrt3aCqENIcbHc5AgifKinM2GGjTh31e3pP0eH+LIclDtju5bgfrrh7DsisMaPuvIdcyuOJ8Ji6penWPlpx'
+    'snsT2xL3o71gOnBHD4QRKJqui4pzuCk7aX6VHrJ5AexENO026LzsDfes86Ebw9OA2pMAqSIYMByZMdNCDm4W1Bj8mC6HwFM77gxG'
+    'xBo3kRlgy1XYsW9HbUcu3sSzDZneBtlvL8PMTWTAgF1j4KDM+J7QNZ/9JIliIVnwdWimzTC5PM/5ZpFytjmARzq8NjxFaIN4Yqi1'
+    'IptOd9gDA7OPDhs+IPYgDcy06pFm4a8zHyOf94AG8QoY7MFCCeGnUiCbdaIe/LAQVygU6riddhQLpUMHnxP5k3sefMWEmKGWgoQe'
+    'DgNv1LaBFlkyIl5B+JqStQ+1gvZG9+R96jSDCegZhA64HJDzKBvtHLC2vJ3rLv+Na4GMxppz0ZMO8uB2Zv+9mHvfipnRSzEdbvVf'
+    'kHH43X9Hxj7t+MdXRwfkgAqO6ci/kN8lqGKRyvQv7LdA5rVIdzGreo0vl9QlT9Z2mRCzSPLsxblK12P0xdSlz9UlMFEmcWcIGGFy'
+    '2iaUZiqLVUfVbPuyoO4+cjy621OlhBmgGZBegrlixBdX6yzBkNydl26iPjpN6eKgG8wsRIJsxmsBCxEgubMb2EE9Xj6ygUfWbdWo'
+    'd7ECvcoUjgEtLKcHXnM8Jels43zETiEMF72ahHoJTAJ4zl2IR5HgTHEd64czdiUU6CHq9P7su0J8he1L2NbnPDP8xrxhuWSrVqhy'
+    'KVh+VcqMLJ9eIYKlVCcqz68wb4wXXh+evrerOHbvwgmJ4SS9pIBtmV6pgnpnsXMHv1NHEorBLqIlKL3V5FR1BJO4Gsr3LwTYiijU'
+    '/ozOuxOuSD1yDQ/G60AD7PUEaEguBaBeF6Y9BPumYw4PlrkX2pGcBfgub6hKEKiB6orNFfgXddoAsY3JGvQSx2R+BrD27LnvcxH7'
+    '0/gp+zf2xdD7+ud4N+MisTVfl4yUwe+dg39SX/cBuXfFYIMuNQCinz4p24PWeyPWPpWDpyoIw2D30c9lVhiHdQAk9Bj31CIifp6x'
+    'Hwp8OWhVUE2KpqJ9cdNW9tx5D0q2gQ1Sg1tWjKxFmX4vfQlu4yKrsGW3BmEKrIfywmy360PdItabhgoLgoWj/oJrxKNQqq5nONoD'
+    'iWtTdyNcCabRYK1OXhEpqTqteRRatoPt79QPpxNdrm4s4BqT65acnl8UBYWsqNSplBMspFfytIWAYfL2FwwK592S6hii3Z6bxM+2'
+    '/CQ94p4cZXdPcw+zDIbZlCWKWbkEcwl9ApxLI8UAylu6CX7KctsknbwkL7U9RYmfkTQlfgaB7Cv6hwqeI7Hqlhw2QbMt3aCRyiR3'
+    'stD4GaiNjQ6O1FsoHx3af7DIQNVMtyXQAH3k4yhVM6KbRTs+imw3BkJkemeCBqYeTH2H8bz0AnpGJWyvGwv8PL0Tg/Coxtc5QN4U'
+    'tU0jduilc1T5kd5h5zbTBeEwZUm5q2OrvKMqSBoo6ZbJkgsWqIIbxDDkyghHciqV123SILotK1FT3PO1ysDSG5V2kUKIVCK6q/D1'
+    'Jg7UFitRP2+L7K/ABlW/NrBqHHj8P8gqdr290YvCZBJNBW2s90pbHJXuP5XU4iN6eX6gZjulDEiHVgT1PzIofccUUjCQLGAhU+e7'
+    't0CmrUuz1pvcS0Aq9qJN9hyaKgF9dIf0IV2aLlPpQNwvVvnZNu/dX5tyG2m2Re5g5IrZAxWCqgZb4KgOLM2b3btJndF7f947ig/n'
+    '2UgWfg7la/UCnTF/vzSHOQxe983DrAsAfN59SXEso+Zlw71uS+wy3dpxuaVt0/SmjvRvRiqE7VYK1YsAjd/wCTsYz/7p19vBqWPD'
+    'Kvlk1sv4gjMvqGe7MUEd8W0JCy54ctHFoo4ybKQ1z0Q76XSpIj6JV2WJLCkwWKOckEptCpVc7mQ3EQ/ZaqeJ1KezXp0TRrqVt3Wm'
+    'Il1ulMtLKslttK7NuxLv5NUMhTpH5bY5PUCG6jdV1ZvxPg30vx2YB9yvQvhZALS8GMu8RRheF/e1z2IsnxVtN8Qa7Xqg9Z7U7OC2'
+    'sDtn+6OBiHKdb9V7un7R23hP+9BhMPGEthKhyp4eAiUnMkSg9nkjCBQ/2giAoYnOwaj32Dx3BDCkSMlPyGjyD1BLAwQUAAAACABu'
+    'IIZdF0RY3u4GAAB+EwAAGQAAAG5leGlzLWNvcmUvbmV4aXMvc3RhdGUucHmtWF9v2zYQf9enIFQUkQBHbQfsJYAGZImDGUviIE6K'
+    'DUVB0BIdc5EoQ6RaZ0/9CHvovmA/ye74R5TsuM3DgiSWyOP9493v7hzHcST5VqhMaaZ59O3rlx/+RvO2WHOlWzigCKsqUjRVxQvd'
+    'tPAqS7LsRFXCI6zXm4prTq5RxAIlkLIpuppLnUXRvWIP/CQi8LNqm5oMFCGi3jSt9pyp1Q4p7XY+3klSs7dphdSJWcnqpuQVLbt6'
+    'Q/9SjUyELEFq/lOaRtHZ5cyK3TzpdSPJ8Uh2FINTIqMRpatOdy2n1CvEpGyASDRSRZFb21RMr5q29u9q3WlR9W9N8ch1/9YtN21T'
+    'cKWshBIEalH3Bvv3CcH/fzeSW7oN0+tKLD3ZDbw6HTdPJZNaFH7rPatEaTSctm3TOipr3+CiHPWyafSECCngOuuVmpBH3kpeTUBg'
+    '8QjXAysK6OFpyKdqHh5463k8cE3tylhWDUqLpaiEfvKkZ/PbKX0/vV3M5tcTsjj7bXp16t+HhxVEWM38qcRc1q+g6hXe6oTMvL7u'
+    '/XejtH0xtGfWUO+EM/DqQ9M+TXY3ZnLVTMgV1wxcxhy3EK2W2Y1zhdteWH84aRBOYDsEZPBCQqlkNQRNGtHr6R+zhbcQqIYOiKKo'
+    'qJhSXqmmvWCignBLptuCb1DJ1MYpROR0u6lEITTh2w3Q8tJnAFCRlT1HPgu9hryDMF5WHD7arsDwLYl+2vDMxDWyK/kKQhsvndJE'
+    '8Wo1IYXz0Mlh19UQtJiwyNfpZRKy24DJadYzdHRpoAAJmReAqesewX6jCUc51K8mfFuckOABcvzLIZ2sEmJFhBISjJYFx9OTPYcO'
+    '1G05eESCF4tepUNcbnhbC6W81H0mB9TKbqa3V7OFueIDrJM7yO6m0+bcZIAKmd/YbgRcXPpyoXezq+n8/u6QxB1YeDlfn6Snl7Pz'
+    '07vv2HQhKn7d6Iumk+WuDL7lRWej0mQK07q1p+IVHMN0iSHxAO5C2ICIwTEsLPGbmAD8AlxhDCZhNzXbFnezz2tRrJMdghTUNfyD'
+    'Ti+w/Wx+dXV6fU6v53f0Yn5/fX7wPueL/atc9I/WHS/3+dn88nJ6hs6m09vb+W30gjP3ADU3cGh67vNKsRWnDiUSdLFJ3QlZSfiD'
+    'ur0EXAsA4/gifFj2E5TIIKnlg8GPsocZIbHcmWAiBn0sLwMwyE371ByovZKuSHOT2SHBCVO4Fg4MkOIZaAjx4XAGyOxdFynU71Zs'
+    'kvTDyc9v334MhIjUQOb1TNLxVhaQlKKJYGlO7tqOHyYzeiGc75eTZBRgXvXcP0xG29x7gaKHc/xnLfElZEzuTM7dZ9gcZU1w4J6C'
+    'z0TLOCGggmVFK6CfYFUS9zhKjl6rI9IyocA5TJJO9mUIWi6ovqwixicn5LWKx0qPftCqCTE5A/8oRlKOrg4G8ErxfZ0M8z2F3G0l'
+    'r1X6XcFWqvdL9olV3Q+0cFFrLt7nk+lrae2ahcRUplHrYNVeN0qjQAxM0/tlAHh+0cUegxbayMn77jGrWbEWEilskRYQzQ0QxPfy'
+    'UTafpc2tRtGWV5wp5I9tYBK/4bp406hjtx6nHqUCbYYtjVbJAIJAJqlAHqLpgLDlrKSabzWUdAUth0aa0UHHHNexYW61wrYjiW9u'
+    'p3d3f9Lr06tpHu/QjwyyJ5F3EucA++/SD+8++tx1n0fxUbrHYQnKPVrvvCKzAEIQfI2snsi3L1+hf/wEnWln4lThRFAzyIRHbqu8'
+    '8zEVmOIOrWpRUmyvx/50lMeiDP70lM94c8S4pxs509oXDbF8FD0BOGz3S8EQbD7ycZscYty0yj3VuNUMVAUoAXlKmc79cJFBOCV+'
+    'vsg6XaSB3Adq7h/ClrlAsezQ5bm9zbCJES00N/1mji+TZ3yTh0e7nbrc2pnmMLNCF96XKPN528nnhk7n0WeHzswcnMlSfBJlxwZn'
+    'fUkDHlDXTPuO86t2YVS0TK2JXnPia/pIFQQmxI4k/vbvP/bXSnVT6qBDN4kCvHvC2EUCwglWul1w2RHgcRxqsXpSmtfEk5JkeC/G'
+    'F8O7SL2gV2QKzu+LIKYITIFaEYAWYgMwBcAKHgGVYW5TTYXhQ5ZPvi/I3BxupiB7YwSBbNxvxI4A8rsn9hUUl4ZTlDXWTp49w32O'
+    'lsAwdMRDhsMh0DLE2Tawe4YhElh2lnjEbjBwOgDwQyf130GM2fXxHveUwLxi9bJkJ+G0F5IM7c2HL+nugOu+3XBjqDdpzxxPgCb5'
+    '54FJozHWBYW3JORKMMMHWI4PIZvdXeajAAjb1pCRPWETnZyHawkbvXfyHS8HEm9RPvZDjyOHEnKxm4o9QAxzEU87CLFfAkWRwCHZ'
+    'dmHYScWU1tANUxqf/F9fRP0HUEsDBBQAAAAIAO0hhl37zqPpJwEAAD0DAAAqAAAAbmV4aXMtY29yZS9uZXhpc19jb3JlLmVnZy1p'
+    'bmZvL1NPVVJDRVMudHh0dZLRTgIxEEXf+ReWbzCKxhiFQHxuhu5QBtqZ2g7K/r1dEai4vDSZe+5Mdm/uYnr38DptQjuKXUyyRauN'
+    'SvAjxgPliTHEpMY0sftV7AbtDlMleKoGCRGUVuRJu2abhQfB2d8SOJZM+SJ5ca6+Hz0wXwk5gPkCtZuLmjACpT+zJK33cvn0ANXM'
+    'EPNGtFIUFOuf8b7kIWkwhwtcSX2kAv1OgrDOg7SkyOgHUQS7A4fDe7m8BZ6ZsZKwQefGxGuZzF+exs9vj7NBuJy9L+6ny0YPOshb'
+    'jMgtsu2MJ97lm0ZkTZ2JQqy3TQk/9pTwtkElGo+fJYXeoZg1T/rXVC2r1VMIJkLKxO6KV1Wp1GMzDB7Q7svuf/rTk9NxEjZ9D/b5'
+    'yniqiwnAcGzoN1BLAwQUAAAACADtIYZdkwbXMgMAAAABAAAAMwAAAG5leGlzLWNvcmUvbmV4aXNfY29yZS5lZ2ctaW5mby9kZXBl'
+    'bmRlbmN5X2xpbmtzLnR4dOMCAFBLAwQUAAAACADtIYZdIvQMVCwAAAAuAAAALwAAAG5leGlzLWNvcmUvbmV4aXNfY29yZS5lZ2ct'
+    'aW5mby9lbnRyeV9wb2ludHMudHh0i07OzyvOz0mNL04uyiwoKY7lykutyCzWTc4vSlWwVQBz9JJzMq1yEzPzuABQSwMEFAAAAAgA'
+    '7SGGXQf+CSsjAAAAJwAAACsAAABuZXhpcy1jb3JlL25leGlzX2NvcmUuZWdnLWluZm8vcmVxdWlyZXMudHh0K6hMScwryUy2szXS'
+    'M+Diik5JLYvlKqgsSS0ugVK6yfllXABQSwMEFAAAAAgA7SGGXUOMpN8IAAAABgAAACwAAABuZXhpcy1jb3JlL25leGlzX2NvcmUu'
+    'ZWdnLWluZm8vdG9wX2xldmVsLnR4dMtLrcgs5gIAUEsDBBQAAAAIAGUhhl2N+sERNgEAABoCAAAZAAAAbmV4aXMtY29yZS9weXBy'
+    'b2plY3QudG9tbHVRS27DIBTccwrEsopR0kpVVck+Qi9gWRXBr8lLMVDAab3rIXrCnqQPiBJvyorPzLyZod/PaMYmLjHBNLAAHzMG'
+    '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'
+    'AAAAAAAAAAAAAKSBAAAAAG5leGlzLWNvcmUvUkVBRE1FLm1kUEsBAhQDFAAAAAgAqh6GXQj0G+25AwAA6RAAACUAAAAAAAAAAAAA'
+    'AKSBAwwAAG5leGlzLWNvcmUvZXhhbXBsZXMvc2FtcGxlX3N0YXRlLmpzb25QSwECFAMUAAAACAB7IIZdhbHaoXoAAACPAAAAHAAA'
+    'AAAAAAAAAAAApIH/DwAAbmV4aXMtY29yZS9uZXhpcy9fX2luaXRfXy5weVBLAQIUAxQAAAAIAKoehl0zFetFhBEAAIRIAAAbAAAA'
+    'AAAAAAAAAACkgbMQAABuZXhpcy1jb3JlL25leGlzL2NoZWNrZXIucHlQSwECFAMUAAAACAAGIYZdPHnbxMIVAABTSAAAFwAAAAAA'
+    'AAAAAAAApIFwIgAAbmV4aXMtY29yZS9uZXhpcy9jbGkucHlQSwECFAMUAAAACACqHoZdfKinMRUAAAATAAAAJwAAAAAAAAAAAAAA'
+    'pIFnOAAAbmV4aXMtY29yZS9uZXhpcy9jb2xsZWN0b3JzL19faW5pdF9fLnB5UEsBAhQDFAAAAAgAqh6GXcCBGiw+CAAAUxgAACMA'
+    'AAAAAAAAAAAAAKSBwTgAAG5leGlzLWNvcmUvbmV4aXMvY29sbGVjdG9ycy9ib290LnB5UEsBAhQDFAAAAAgAqh6GXZcmyacwCQAA'
+    'LCIAACgAAAAAAAAAAAAAAKSBQEEAAG5leGlzLWNvcmUvbmV4aXMvY29sbGVjdG9ycy9pbml0cmFtZnMucHlQSwECFAMUAAAACACq'
+    'HoZdMY7eIpMOAAA9MwAAJQAAAAAAAAAAAAAApIG2SgAAbmV4aXMtY29yZS9uZXhpcy9jb2xsZWN0b3JzL2tlcm5lbC5weVBLAQIU'
+    'AxQAAAAIANEghl1eAUESvgkAADccAAAnAAAAAAAAAAAAAACkgYxZAABuZXhpcy1jb3JlL25leGlzL2NvbGxlY3RvcnMvcGFja2Fn'
+    'ZXMucHlQSwECFAMUAAAACACqHoZdbJpyl+EQAABXNgAAJgAAAAAAAAAAAAAApIGPYwAAbmV4aXMtY29yZS9uZXhpcy9jb2xsZWN0'
+    'b3JzL3N0b3JhZ2UucHlQSwECFAMUAAAACAB7IIZdgrdFKlEAAAB8AAAAIwAAAAAAAAAAAAAApIG0dAAAbmV4aXMtY29yZS9uZXhp'
+    'cy9jb21wYXRpYmlsaXR5Lmpzb25QSwECFAMUAAAACABoIIZdakdVCh8BAADIAQAAIQAAAAAAAAAAAAAApIFGdQAAbmV4aXMtY29y'
+    'ZS9uZXhpcy9jb21wYXRpYmlsaXR5LnB5UEsBAhQDFAAAAAgABiGGXV2qG9DOEgAAOU4AAB0AAAAAAAAAAAAAAKSBpHYAAG5leGlz'
+    'LWNvcmUvbmV4aXMvZGlhZ25vc2lzLnB5UEsBAhQDFAAAAAgAqh6GXeRfTh04CAAAGhcAABoAAAAAAAAAAAAAAKSBrYkAAG5leGlz'
+    'LWNvcmUvbmV4aXMvbG9nZ2VyLnB5UEsBAhQDFAAAAAgAqh6GXf0OQmzPDAAA+yYAABsAAAAAAAAAAAAAAKSBHZIAAG5leGlzLWNv'
+    'cmUvbmV4aXMvcGxhbm5lci5weVBLAQIUAxQAAAAIAKoehl255NbwCwcAADkUAAAgAAAAAAAAAAAAAACkgSWfAABuZXhpcy1jb3Jl'
+    'L25leGlzL3BsYXNtYV93YXRjaC5weVBLAQIUAxQAAAAIAK4lhl11oGe8NTQAAL7QAAAaAAAAAAAAAAAAAACkgW6mAABuZXhpcy1j'
+    'b3JlL25leGlzL3JlcGFpci5weVBLAQIUAxQAAAAIAA0hhl2EqcssywkAAM8iAAAcAAAAAAAAAAAAAACkgdvaAABuZXhpcy1jb3Jl'
+    'L25leGlzL3JlcG9ydGVyLnB5UEsBAhQDFAAAAAgAaiCGXfE1m5lhDAAAnS4AABoAAAAAAAAAAAAAAKSB4OQAAG5leGlzLWNvcmUv'
+    'bmV4aXMvc2NoZW1hLnB5UEsBAhQDFAAAAAgAcSCGXd+wO0DCFAAAfEgAABwAAAAAAAAAAAAAAKSBefEAAG5leGlzLWNvcmUvbmV4'
+    'aXMvc25hcHNob3QucHlQSwECFAMUAAAACABuIIZdF0RY3u4GAAB+EwAAGQAAAAAAAAAAAAAApIF1BgEAbmV4aXMtY29yZS9uZXhp'
+    'cy9zdGF0ZS5weVBLAQIUAxQAAAAIAO0hhl37zqPpJwEAAD0DAAAqAAAAAAAAAAAAAACkgZoNAQBuZXhpcy1jb3JlL25leGlzX2Nv'
+    'cmUuZWdnLWluZm8vU09VUkNFUy50eHRQSwECFAMUAAAACADtIYZdkwbXMgMAAAABAAAAMwAAAAAAAAAAAAAApIEJDwEAbmV4aXMt'
+    'Y29yZS9uZXhpc19jb3JlLmVnZy1pbmZvL2RlcGVuZGVuY3lfbGlua3MudHh0UEsBAhQDFAAAAAgA7SGGXSL0DFQsAAAALgAAAC8A'
+    'AAAAAAAAAAAAAKSBXQ8BAG5leGlzLWNvcmUvbmV4aXNfY29yZS5lZ2ctaW5mby9lbnRyeV9wb2ludHMudHh0UEsBAhQDFAAAAAgA'
+    '7SGGXQf+CSsjAAAAJwAAACsAAAAAAAAAAAAAAKSB1g8BAG5leGlzLWNvcmUvbmV4aXNfY29yZS5lZ2ctaW5mby9yZXF1aXJlcy50'
+    'eHRQSwECFAMUAAAACADtIYZdQ4yk3wgAAAAGAAAALAAAAAAAAAAAAAAApIFCEAEAbmV4aXMtY29yZS9uZXhpc19jb3JlLmVnZy1p'
+    'bmZvL3RvcF9sZXZlbC50eHRQSwECFAMUAAAACABlIYZdjfrBETYBAAAaAgAAGQAAAAAAAAAAAAAApIGUEAEAbmV4aXMtY29yZS9w'
+    'eXByb2plY3QudG9tbFBLAQIUAxQAAAAIAAMghl2L7xCtngEAANUEAAAgAAAAAAAAAAAAAACkgQESAQBuZXhpcy1jb3JlL3Rlc3Rz'
+    'L3Rlc3RfY2hlY2tlci5weVBLAQIUAxQAAAAIANYghl24YSvCLAMAAAsIAAAqAAAAAAAAAAAAAACkgd0TAQBuZXhpcy1jb3JlL3Rl'
+    'c3RzL3Rlc3RfY29sbGVjdG9yX3BhcnNpbmcucHlQSwECFAMUAAAACAAyH4Zd3AhlLNoBAAByBAAAIAAAAAAAAAAAAAAApIFRFwEA'
+    'bmV4aXMtY29yZS90ZXN0cy90ZXN0X3BsYW5uZXIucHlQSwECFAMUAAAACAAyH4ZduONy7EADAABMCwAAKAAAAAAAAAAAAAAApIFp'
+    'GQEAbmV4aXMtY29yZS90ZXN0cy90ZXN0X3JlcGFpcl9leGVjdXRvci5weVBLAQIUAxQAAAAIABQhhl23LiBKbAIAAHsGAAAzAAAA'
+    'AAAAAAAAAACkge8cAQBuZXhpcy1jb3JlL3Rlc3RzL3Rlc3RfcmVwb3J0ZXJfY29sbGVjdGlvbl9zdGF0dXMucHlQSwECFAMUAAAA'
+    'CACGIIZdbt5fCI8CAACzBwAAKQAAAAAAAAAAAAAApIGsHwEAbmV4aXMtY29yZS90ZXN0cy90ZXN0X3NuYXBzaG90X21hbmFnZXIu'
+    'cHlQSwUGAAAAACIAIgCsCgAAgiIBAAAA'
 )
 
 
@@ -1137,6 +1268,304 @@ _NEXIS_CORE_ZIP = _decode_nexis_core_zip(_NEXIS_CORE_ZIP_B64)
 import urllib.request
 import re as _re
 
+
+# ─── libadwaita compatibility ────────────────────────────────────────────────
+# NEXIS uses Adw.ToolbarView (libadwaita 1.4) and Adw.AlertDialog (1.5). Older
+# distributions (Ubuntu 22.04/23.04, Debian 12, Fedora 38 ...) ship older
+# libadwaita, where those do not exist and the app would crash at startup.
+# Where they are missing, equivalent stand-ins are provided. Where they exist
+# nothing is changed (set NEXIS_FORCE_COMPAT=1 to test the stand-ins anyway).
+_FORCE_COMPAT = bool(os.environ.get("NEXIS_FORCE_COMPAT"))
+
+
+class _ToolbarViewShim(Gtk.Box):
+    """Minimal Adw.ToolbarView: top bars above a content widget."""
+
+    def __init__(self, **kwargs):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, **kwargs)
+        self._top_bars = []
+        self._content = None
+
+    def add_top_bar(self, widget):
+        if self._content is not None:
+            after = self._top_bars[-1] if self._top_bars else None
+            self.insert_child_after(widget, after)
+        else:
+            self.append(widget)
+        self._top_bars.append(widget)
+
+    def set_content(self, widget):
+        if self._content is not None:
+            self.remove(self._content)
+        self._content = widget
+        if widget is not None:
+            widget.set_vexpand(True)
+            self.append(widget)
+
+    def get_content(self):
+        return self._content
+
+
+class _ResponseAppearanceShim:
+    DEFAULT = "default"
+    SUGGESTED = "suggested"
+    DESTRUCTIVE = "destructive"
+
+
+class _AlertDialogShim:
+    """Minimal Adw.AlertDialog for libadwaita < 1.5, built on a modal window."""
+
+    @classmethod
+    def new(cls, heading="", body=""):
+        return cls(heading, body)
+
+    def __init__(self, heading="", body=""):
+        self._heading, self._body = heading, body
+        self._responses = []            # [(id, label)]
+        self._appearance = {}
+        self._default = None
+        self._close = None
+        self._extra = None
+        self._handlers = []
+        self._window = None
+        self._answered = False
+
+    def set_heading(self, heading):
+        self._heading = heading
+
+    def set_body(self, body):
+        self._body = body
+
+    def add_response(self, response_id, label):
+        self._responses.append((response_id, label))
+
+    def set_response_appearance(self, response_id, appearance):
+        self._appearance[response_id] = appearance
+
+    def set_default_response(self, response_id):
+        self._default = response_id
+
+    def set_close_response(self, response_id):
+        self._close = response_id
+
+    def set_extra_child(self, widget):
+        self._extra = widget
+
+    def get_extra_child(self):
+        return self._extra
+
+    def connect(self, signal, callback, *args):
+        if signal == "response":
+            self._handlers.append((callback, args))
+        return len(self._handlers)
+
+    def _answer(self, response_id):
+        if self._answered:
+            return
+        self._answered = True
+        window, self._window = self._window, None
+        if window is not None:
+            window.destroy()
+        for callback, args in list(self._handlers):
+            callback(self, response_id, *args)
+
+    def close(self):
+        self._answer(self._close if self._close is not None else
+                     (self._responses[-1][0] if self._responses else ""))
+
+    def present(self, parent=None):
+        window = Adw.Window(modal=True, title=self._heading)
+        if parent is not None:
+            window.set_transient_for(parent)
+        window.set_default_size(440, -1)
+        window.set_resizable(False)
+        window.add_css_class("nexis-popup")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(24)
+        title = Gtk.Label(label=self._heading)
+        title.add_css_class("title-3")
+        title.set_wrap(True); title.set_xalign(0)
+        box.append(title)
+        if self._body:
+            body = Gtk.Label(label=self._body)
+            body.set_wrap(True); body.set_xalign(0)
+            box.append(body)
+        if self._extra is not None:
+            box.append(self._extra)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_halign(Gtk.Align.END)
+        default_button = None
+        for response_id, label in self._responses:
+            button = Gtk.Button(label=label)
+            appearance = self._appearance.get(response_id)
+            if appearance == _ResponseAppearanceShim.SUGGESTED \
+                    or str(appearance).endswith("SUGGESTED"):
+                button.add_css_class("suggested-action")
+            elif appearance == _ResponseAppearanceShim.DESTRUCTIVE \
+                    or str(appearance).endswith("DESTRUCTIVE"):
+                button.add_css_class("destructive-action")
+            button.connect("clicked", lambda _b, rid=response_id: self._answer(rid))
+            row.append(button)
+            if response_id == self._default:
+                default_button = button
+        box.append(row)
+        window.set_content(box)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, keyval, *_a:
+                     (self.close(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        window.add_controller(keys)
+        window.connect("close-request", lambda _w: (self.close(), False)[1])
+        self._window = window
+        window.present()
+        if default_button is not None:
+            window.set_default_widget(default_button)
+            default_button.grab_focus()
+
+
+if _FORCE_COMPAT or not hasattr(Adw, "ToolbarView"):
+    Adw.ToolbarView = _ToolbarViewShim
+if _FORCE_COMPAT or not hasattr(Adw, "AlertDialog"):
+    Adw.AlertDialog = _AlertDialogShim
+if _FORCE_COMPAT or not hasattr(Adw, "ResponseAppearance"):
+    Adw.ResponseAppearance = _ResponseAppearanceShim
+
+# ─── Smooth mouse-wheel scrolling ────────────────────────────────────────────
+# GTK4 moves a ScrolledWindow in one abrupt jump per wheel notch, which looks
+# choppy. NexisScrolledWindow eases wheel scrolling toward its target over a
+# few frames. Touchpads and other precise devices already scroll smoothly, so
+# they are left to GTK. Every `Gtk.ScrolledWindow()` in the app becomes one.
+_SCROLL_IDLE_MS = 220
+
+
+def _mark_scrolling(widget):
+    """Pause the always-running header animations while the user scrolls.
+
+    Those infinite animations repaint the window every frame, which competes
+    with scrolling. A CSS class on the window pauses them (see CSS); it is
+    removed shortly after the last scroll event.
+    """
+    root = widget.get_root()
+    if root is None or not hasattr(root, "add_css_class"):
+        return
+    root.add_css_class("nexis-scrolling")
+    previous = getattr(root, "_nexis_scroll_timer", 0)
+    if previous:
+        GLib.source_remove(previous)
+
+    def resume():
+        root._nexis_scroll_timer = 0
+        root.remove_css_class("nexis-scrolling")
+        return GLib.SOURCE_REMOVE
+    root._nexis_scroll_timer = GLib.timeout_add(_SCROLL_IDLE_MS, resume)
+
+
+class NexisScrolledWindow(Gtk.ScrolledWindow):
+    _EASE_SECONDS = 0.065         # time constant of the ease-out (smaller = snappier)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._smooth_target = None
+        self._smooth_set = None
+        self._smooth_tick_id = 0
+        self._smooth_clock = None
+        controller = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        controller.connect("scroll", self._on_wheel)
+        self.add_controller(controller)
+
+    def _inner_scroller_wants(self, controller, direction):
+        """True if a nested ScrolledWindow under the pointer can take this scroll."""
+        try:
+            native = self.get_native()
+            device = controller.get_current_event_device()
+            if native is None or device is None:
+                return False
+            # GTK4 scroll events carry no coordinates, so ask the seat's logical
+            # pointer (the event's own device is the physical one and has none).
+            surface, sx, sy = device.get_seat().get_pointer().get_surface_at_position()
+            if surface is None or surface is not native.get_surface():
+                return False
+            tx, ty = native.get_surface_transform()
+            gi.require_version("Graphene", "1.0")
+            from gi.repository import Graphene
+            found, point = native.compute_point(self, Graphene.Point().init(sx - tx, sy - ty))
+            if not found:
+                return False
+            widget = self.pick(point.x, point.y, Gtk.PickFlags.DEFAULT)
+            while widget is not None and widget is not self:
+                if isinstance(widget, Gtk.ScrolledWindow):
+                    adj = widget.get_vadjustment()
+                    room = adj.get_upper() - adj.get_page_size() - adj.get_lower()
+                    value = adj.get_value() - adj.get_lower()
+                    if room > 1 and ((direction > 0 and value < room - 0.5)
+                                     or (direction < 0 and value > 0.5)):
+                        return True
+                widget = widget.get_parent()
+        except Exception:
+            return False
+        return False
+
+    def _on_wheel(self, controller, dx, dy):
+        adj = self.get_vadjustment()
+        lower = adj.get_lower()
+        top = adj.get_upper() - adj.get_page_size()
+        if top - lower <= 1 or dy == 0:
+            return False                       # nothing to scroll here
+        _mark_scrolling(self)
+        try:
+            is_wheel = controller.get_unit() == Gdk.ScrollUnit.WHEEL
+        except AttributeError:
+            is_wheel = False
+        if not is_wheel:
+            return False                       # touchpad etc.: GTK already smooths it
+        if self._inner_scroller_wants(controller, dy):
+            return False                       # a nested scroller handles this one
+        animating = self._smooth_tick_id != 0
+        base = self._smooth_target if (animating and self._smooth_target is not None) \
+            else adj.get_value()
+        if not animating and ((dy > 0 and base >= top - 0.5) or (dy < 0 and base <= lower + 0.5)):
+            return False                       # at an edge: let an outer scroller continue
+        step = max(adj.get_page_size(), 1.0) ** (2.0 / 3.0)    # same notch size GTK uses
+        self._smooth_target = max(lower, min(top, base + dy * step))
+        if not animating:
+            self._smooth_set = adj.get_value()
+            self._smooth_clock = None
+            self._smooth_tick_id = self.add_tick_callback(self._smooth_tick)
+        return True
+
+    def _smooth_tick(self, widget, frame_clock):
+        import math
+        adj = self.get_vadjustment()
+        now = frame_clock.get_frame_time() / 1_000_000.0
+        dt = 0.016 if self._smooth_clock is None else min(max(now - self._smooth_clock, 0.0), 0.05)
+        self._smooth_clock = now
+        value = adj.get_value()
+        if self._smooth_set is not None and abs(value - self._smooth_set) > 1.5:
+            return self._smooth_stop()         # moved by something else (scrollbar, keys, code)
+        target = self._smooth_target
+        if target is None:
+            return self._smooth_stop()
+        remaining = target - value
+        if abs(remaining) < 0.5:
+            adj.set_value(target)
+            return self._smooth_stop()
+        new_value = value + remaining * (1.0 - math.exp(-dt / self._EASE_SECONDS))
+        adj.set_value(new_value)
+        self._smooth_set = adj.get_value()
+        _mark_scrolling(self)
+        return GLib.SOURCE_CONTINUE
+
+    def _smooth_stop(self):
+        self._smooth_tick_id = 0
+        self._smooth_target = None
+        self._smooth_set = None
+        return GLib.SOURCE_REMOVE
+
+
+Gtk.ScrolledWindow = NexisScrolledWindow      # all later Gtk.ScrolledWindow() calls get smooth scrolling
+
+
 # ─── App categories (used by the sidebar "Apps" sub-menu + grid filter) ──────
 APP_CATEGORIES = [
     {"id": "gaming",        "icon": "🎮", "name": "Gaming"},
@@ -1157,7 +1586,7 @@ APPS = [
     {"name": "Discord",      "pkg": "discord",                "icon": "🎮", "desc": "Voice, video & text chat for communities",     "update_cmd": "yay -S discord --noconfirm --sudoflags '-A'",                "category": "gaming"},
     {"name": "Steam",        "pkg": "steam",                  "icon": "🕹️", "desc": "Valve's game store and launcher",              "update_cmd": "yay -S steam --noconfirm --sudoflags '-A'",                  "category": "gaming"},
     {"name": "Spotify",      "pkg": "spotify",                "icon": "🎵", "desc": "Music streaming — millions of songs",          "update_cmd": "yay -S spotify --noconfirm --sudoflags '-A'",                "category": "entertainment"},
-    {"name": "VLC",          "pkg": "vlc",                    "icon": "🎬", "desc": "Universal media player for any format",        "update_cmd": "sudo pacman -S vlc --noconfirm --sudoflags '-A'",            "category": "entertainment"},
+    {"name": "VLC",          "pkg": "vlc",                    "icon": "🎬", "desc": "Universal media player for any format",        "update_cmd": "sudo pacman -S vlc --noconfirm",            "category": "entertainment"},
     {"name": "Kodi",         "pkg": "kodi",                   "icon": "📺", "desc": "Home theater software & media center",         "update_cmd": "sudo pacman -S kodi --noconfirm",                            "category": "entertainment"},
     {"name": "Stremio",      "pkg": "stremio",                "icon": "🍿", "desc": "Stream and organize movies & shows",           "update_cmd": "yay -S stremio --noconfirm --sudoflags '-A'",                "category": "entertainment"},
 
@@ -1383,7 +1812,7 @@ ALL_FIXES = {
         "icon": "🔊",
         "desc": "Restart PipeWire/PulseAudio & install missing audio packages",
         "cmds": [
-            "sudo pacman -S --needed --noconfirm pipewire pipewire-pulse pipewire-alsa wireplumber --sudoflags '-A' 2>/dev/null || true",
+            "sudo pacman -S --needed --noconfirm pipewire pipewire-pulse pipewire-alsa wireplumber 2>/dev/null || true",
             "systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || pulseaudio --kill && pulseaudio --start",
             "echo 'Audio restarted.'",
         ],
@@ -1507,7 +1936,7 @@ ALL_FIXES = {
         "icon": "🖨️",
         "desc": "Install CUPS & enable printer service",
         "cmds": [
-            "sudo pacman -S --needed --noconfirm cups cups-filters --sudoflags '-A' 2>/dev/null || true",
+            "sudo pacman -S --needed --noconfirm cups cups-filters 2>/dev/null || true",
             "sudo systemctl enable --now cups",
             "echo 'CUPS running — visit http://localhost:631 to add your printer.'",
         ],
@@ -1563,7 +1992,7 @@ ALL_FIXES = {
         "icon": "🔋",
         "desc": "Laptop battery optimizer — auto-tunes power settings",
         "cmds": [
-            "sudo pacman -S --needed --noconfirm tlp tlp-rdw --sudoflags '-A' 2>/dev/null || true",
+            "sudo pacman -S --needed --noconfirm tlp tlp-rdw 2>/dev/null || true",
             "sudo systemctl enable --now tlp",
             "sudo systemctl enable --now NetworkManager-dispatcher",
             "echo 'TLP running.'",
@@ -1837,21 +2266,25 @@ CSS = """
   to   { opacity: 1; margin-top: 0; }
 }
 @keyframes bounce-down {
-  0%, 100% { margin-top: 0px; opacity: 0.75; }
-  50%      { margin-top: 3px; opacity: 1; }
+  0%   { margin-top: 0px; opacity: 0.75; }
+  50%  { margin-top: 3px; opacity: 1; }
+  100% { margin-top: 0px; opacity: 0.75; }
 }
 @keyframes progress-shimmer {
   0%   { background-position: 0% 0%; }
   100% { background-position: 200% 0%; }
 }
 @keyframes cursor-blink {
-  0%, 45%  { opacity: 1; }
-  50%, 95% { opacity: 0.15; }
-  100%     { opacity: 1; }
+  0%   { opacity: 1; }
+  45%  { opacity: 1; }
+  50%  { opacity: 0.15; }
+  95%  { opacity: 0.15; }
+  100% { opacity: 1; }
 }
 @keyframes wordmark-breathe {
-  0%, 100% { opacity: 0.82; }
-  50%      { opacity: 1; }
+  0%   { opacity: 0.82; }
+  50%  { opacity: 1; }
+  100% { opacity: 0.82; }
 }
 @keyframes header-ambient {
   0%   { background-position: 0% 0%; }
@@ -2523,6 +2956,11 @@ window { background-color: #0d0f12; color: #e2e4e5; }
   border: none;
 }
 .yay-overlay-btn:hover { background: #f0b566; }
+.yay-overlay-skip {
+  background: transparent; color: #9aa1a8; border: 1px solid #343b43;
+  border-radius: 12px; font-weight: 700; font-size: 12px; padding: 9px 24px; margin-top: 12px;
+}
+.yay-overlay-skip:hover { color: #e2e4e5; border-color: #5a636d; }
 
 /* ── Driver warning overlay ── */
 .driver-warn-backdrop {
@@ -2695,6 +3133,20 @@ window { background-color: #0d0f12; color: #e2e4e5; }
   box-shadow: 0 12px 34px alpha(#000, 0.45);
 }
 .sound-wizard-title { font-size: 16px; font-weight: 800; color: #e2e8f0; }
+/* Separate popup windows: the window itself is the dark card, so there is no
+   second, larger black rectangle behind a smaller card. */
+window.nexis-popup {
+  background: #15181c; border: 1px solid #2b3340; border-radius: 18px;
+}
+/* While the user scrolls, pause the always-running animations so the window is not
+   repainting them every frame on top of the scrolling itself. */
+window.nexis-scrolling .nexis-header,
+window.nexis-scrolling .nexis-header-accent,
+window.nexis-scrolling .nexis-wordmark,
+window.nexis-scrolling .nexis-cursor,
+window.nexis-scrolling .download-banner-icon,
+window.nexis-scrolling .download-progress progress { animation-play-state: paused; }
+.nexis-popup-card { background: transparent; border: none; box-shadow: none; border-radius: 18px; }
 .sound-wizard-body { padding: 18px 22px 22px; }
 .recovery-disk-row  { background: #111128; border-radius: 10px; padding: 10px 14px; }
 .recovery-disk-name { font-size: 12px; font-weight: 700; color: #c8d0e8; }
@@ -2705,11 +3157,180 @@ window { background-color: #0d0f12; color: #e2e4e5; }
 }
 .welcome-recovery-title { font-size: 12px; font-weight: 800; color: #60a5fa; }
 .welcome-recovery-desc  { font-size: 11px; color: #6b7a99; }
+
+/* ── Category chips above the app list ── */
+.cat-chip-row { margin-bottom: 2px; }
+.cat-chip-row flowboxchild { padding: 0; min-height: 0; }
+.cat-chip {
+  background: alpha(#ffffff, 0.04); color: #a3aab2; border: 1px solid #272d34;
+  border-radius: 14px; padding: 3px 13px; min-height: 0; font-size: 11px; font-weight: 700;
+}
+.cat-chip:hover { color: #e2e4e5; border-color: #414a54; background: alpha(#ffffff, 0.07); }
+.cat-chip-active, .cat-chip-active:hover {
+  background: alpha(#e8a54b, 0.16); color: #e8a54b; border-color: alpha(#e8a54b, 0.55);
+}
+
+/* ── Sidebar density: all ten page links fit without scrolling ── */
+.sidebar-btn { padding-top: 6px; padding-bottom: 6px; }
+.sidebar-group-label { padding-top: 9px; }
+
+/* ── Readability pass: text that was far too dim to read comfortably ── */
+.app-pkg { color: #7d8085; }
+.fix-desc { color: #7d8085; }
+.history-time { color: #7d8085; }
+.recovery-step-wait { color: #7b7f94; }
+.gsearch-empty-label { color: #7b7f83; }
+.search-empty-label { color: #7b7f83; }
+.sfc-empty-label { color: #7b7f83; }
+.sfi-empty-label { color: #7b7f83; }
+.update-version-na { color: #7b7f83; }
+.sfc-file-pkg { color: #7b7f85; }
+.recovery-disk-info { color: #77808e; }
+.app-desc { color: #7b8086; }
+.badge-checking { color: #7b8085; }
+.diag-key { color: #7b8085; }
+.gsearch-result-meta { color: #7b8085; }
+.sfc-scan-status { color: #7b8085; }
+.sfc-subtitle { color: #7b8085; }
+.sudo-label { color: #7b8085; }
+.svc-status-inactive { color: #7b8085; }
+.update-status-lbl { color: #7b8085; }
+.sfi-file-path-modified { color: #9d7676; }
+.sfi-file-path { color: #7a7f86; }
+.sfi-lock-icon { color: #7a7f86; }
+.welcome-recovery-desc { color: #717f9d; }
+.sidebar-group-label { color: #707478; }
+.nexis-version { color: #717578; }
+.section-eyebrow { color: #71757a; }
+.terminal-title { color: #71757a; }
+.nexis-tagline { color: #6f747a; }
+.sidebar-btn { color: #82868b; }
+.sidebar-btn-sub { color: #7b7f85; }
+/* Disabled buttons: still clearly inactive, but their label is readable */
+.sudo-entry:disabled { color: #64686e; }
+.sudo-btn:disabled { color: #6e7277; }
+.yay-install-btn:disabled { color: #766a51; }
+.batch-btn:disabled { color: #62686e; }
+.btn-install:disabled { color: #6e7277; }
+.btn-reinstall:disabled { color: #676b71; }
+.btn-uninstall:disabled { color: #676b71; }
+.btn-fix:disabled { color: #65696f; }
+.btn-advanced:disabled { color: #6c6179; }
+.sfc-fix-btn:disabled { color: #6e7277; }
+.btn-svc:disabled { color: #65696f; }
+.btn-update:disabled { color: #5f6964; }
+.btn-update-all:disabled { color: #647269; }
+.btn-win:disabled { color: #6e7277; }
+.btn-screen:disabled { color: #65696f; }
+.uninstall-confirm-btn:disabled { color: #857373; }
+.sfi-repair-btn:disabled { color: #6e7277; }
+.sfi-scan-btn:disabled { color: #65696f; }
 """
+SPLASH_CSS = b"""
+window.nexis-splash {
+  background: #0c0f12; border: 1px solid #222a31; border-radius: 16px;
+}
+.nexis-splash-word {
+  font-size: 46px; font-weight: 900; color: #eae7e1; letter-spacing: 7px;
+  font-family: "JetBrains Mono","Fira Code","Hack","Monospace",monospace;
+}
+.nexis-splash-cursor { font-size: 40px; color: #e8a54b; margin-left: 3px; }
+.nexis-splash-tag { font-size: 10px; font-weight: 700; color: #565c62; letter-spacing: 4px; }
+.nexis-splash-status { font-size: 12px; color: #8a929a; }
+.nexis-splash-version { font-size: 10px; color: #3a3f44; font-family: monospace; letter-spacing: 1px; }
+progressbar.nexis-splash-bar trough { min-height: 4px; background: #161c22; border-radius: 4px; border: none; }
+progressbar.nexis-splash-bar progress { min-height: 4px; background: #e8a54b; border-radius: 4px; border: none; }
+"""
+
+
+class NexisSplash(Gtk.Window):
+    """Small loading screen shown while the main window is being built.
+
+    The main window is large (every page is built up front), which used to
+    leave the user staring at nothing. This stays on screen, with a progress
+    bar, until the real window is ready and presented.
+    """
+
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.set_title("NEXIS")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(440, 270)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(SPLASH_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.add_css_class("nexis-splash")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        box.set_margin_top(34); box.set_margin_bottom(26)
+        box.set_margin_start(40); box.set_margin_end(40)
+        box.set_valign(Gtk.Align.CENTER)
+
+        word_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        word_row.set_halign(Gtk.Align.CENTER)
+        word = Gtk.Label(label="NEXIS"); word.add_css_class("nexis-splash-word")
+        cursor = Gtk.Label(label="█"); cursor.add_css_class("nexis-splash-cursor")
+        cursor.set_valign(Gtk.Align.END)
+        word_row.append(word); word_row.append(cursor)
+        box.append(word_row)
+
+        tag = Gtk.Label(label="CACHY OS TOOLKIT"); tag.add_css_class("nexis-splash-tag")
+        tag.set_margin_top(4)
+        box.append(tag)
+
+        self._bar = Gtk.ProgressBar()
+        self._bar.add_css_class("nexis-splash-bar")
+        self._bar.set_margin_top(34)
+        box.append(self._bar)
+
+        self._status = Gtk.Label(label="Starting…")
+        self._status.add_css_class("nexis-splash-status")
+        self._status.set_halign(Gtk.Align.START)
+        self._status.set_margin_top(10)
+        box.append(self._status)
+
+        ver = Gtk.Label(label=f"v{NEXIS_APP_VERSION}")
+        ver.add_css_class("nexis-splash-version")
+        ver.set_halign(Gtk.Align.END)
+        ver.set_margin_top(14)
+        box.append(ver)
+        self.set_child(box)
+
+    @staticmethod
+    def _pump(wait=0.018):
+        """Let GTK paint and animate for about one frame, without blocking."""
+        ctx = GLib.MainContext.default()
+        end = time.monotonic() + wait
+        while True:
+            for _ in range(200):
+                if not ctx.iteration(False):
+                    break
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.002)
+
+    def show_and_wait(self):
+        """Show the splash and give the compositor time to actually map it."""
+        self.present()
+        deadline = time.monotonic() + 0.4
+        while not self.get_mapped() and time.monotonic() < deadline:
+            self._pump(0.01)
+        self._pump()
+
+    def step(self, text, fraction):
+        self._status.set_label(text)
+        self._bar.set_fraction(max(0.0, min(1.0, fraction)))
+        self._pump()
+
+
 class NEXISApp(Adw.Application):
     def __init__(self):
         super().__init__(application_id="com.nexis.cachy")
         self.connect("activate", self._on_activate)
+        self._starting = False
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -2719,9 +3340,32 @@ class NEXISApp(Adw.Application):
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
 
     def _on_activate(self, app):
-        self.win = NEXISWindow(application=app)
+        # Launching NEXIS again while it is open used to build a second full
+        # window (and orphan the first). Bring the existing one forward instead.
+        existing = getattr(self, "win", None)
+        if existing is not None:
+            existing.present()
+            return
+        if self._starting:
+            return
+        self._starting = True
+        splash = NexisSplash(app)
+        splash.show_and_wait()
+        try:
+            self.win = NEXISWindow(application=app, splash=splash)
+        except Exception:
+            splash.destroy()
+            self._starting = False
+            raise
         self.win.present()
+        GLib.timeout_add(150, self._close_splash, splash)
         GLib.timeout_add(200, self.win._maybe_show_welcome)
+        self._starting = False
+
+    @staticmethod
+    def _close_splash(splash):
+        splash.destroy()
+        return False
 
     def do_shutdown(self):
         if hasattr(self, "win"):
@@ -2845,12 +3489,21 @@ class NEXISWindow(Adw.ApplicationWindow):
     }
 
     def __init__(self, **kw):
+        splash = kw.pop("splash", None)
         super().__init__(**kw)
+        self._boot_splash = splash
+        self._booting = True
+        self._boot_deferred = []
         self.set_title("NEXIS")
         self.set_default_size(1280, 850)
+        self._boot_step("Starting up…", 0.05)
 
         self.yay_ok       = False
         self.sudo_ok      = False
+        # pacman = Arch-family package manager. Without it (e.g. Ubuntu, Fedora) the
+        # package features cannot work, but the rest of the toolkit still can.
+        self._pacman_available = shutil.which("pacman") is not None
+        self._limited_mode = False
         self._running     = False
         self._operation_manager = OperationManager()
         self._active_operation_id = None
@@ -2883,6 +3536,15 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._sudo_askpass_dialog = None
         self._sudo_askpass_active_request_id = None
         self._sudo_askpass_stopped = threading.Event()
+        # Password from the top bar, kept in memory for this session only so sudo's
+        # per-step prompts can be answered without a popup each time (see
+        # _askpass_auto_answer). Wiped on rejection, on re-lock, after 30 idle
+        # minutes and when NEXIS closes. Never written to disk or logged.
+        self._sudo_secret = None
+        self._sudo_secret_lock = threading.Lock()
+        self._sudo_last_auto = None
+        self._sudo_secret_used = 0.0
+        self._sudo_idle_timer = 0
         self._setup_sudo_askpass()
         # ── New v9.0 state ──────────────────────────────────────────────────
         self._history: list[dict] = []        # package history log
@@ -2891,6 +3553,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._task_cancelled = False          # cancel flag for background tasks
 
         # CSS
+        self._boot_step("Loading styles…", 0.12)
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
@@ -2912,6 +3575,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         toolbar_view.set_content(root)
         self.set_content(toolbar_view)
 
+        self._boot_step("Building interface…", 0.22)
         root.append(self._build_header())
         root.append(self._build_sudo_bar())
         # sudo warning — shown when yay is missing AND sudo not authenticated
@@ -2938,6 +3602,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         # (search bar + Apps categories + SYSTEM + TOOLS groups) never forces
         # the whole window taller than the screen. A Paned lets the user drag
         # the divider to adjust the sidebar width.
+        self._boot_step("Building sidebar…", 0.32)
         self._tab_row_widget = self._build_tab_row()
         sidebar_scroll = Gtk.ScrolledWindow()
         sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -2979,31 +3644,43 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._stack_overlay.add_overlay(self._uninstall_sudo_overlay)
 
         # Page 1: Apps + Fixes (split)
+        self._boot_step("Loading apps…", 0.42)
         self._stack.add_named(self._build_main_page(), "main")
         # Gaming and Windows Apps are now categories inside the unified
         # Apps page (Apps ▸ Gaming / Apps ▸ Windows Apps) instead of their
         # own standalone sidebar tabs — see APP_CATEGORIES.
         # Page 4: Screen / NVIDIA
+        self._boot_step("Loading display tools…", 0.52)
         self._stack.add_named(self._build_screen_page(), "screen")
         # Page 5: Common Issues
+        self._boot_step("Loading common fixes…", 0.58)
         self._stack.add_named(self._build_issues_page(), "issues")
         # Page 6: System (Drivers + Performance)
+        self._boot_step("Loading system tools…", 0.64)
         self._stack.add_named(self._build_system_page(), "system")
         # Page 7: Advanced fixes
+        self._boot_step("Loading advanced fixes…", 0.7)
         self._stack.add_named(self._build_advanced_page(), "advanced")
         # Page 8: Power management
+        self._boot_step("Loading power options…", 0.75)
         self._stack.add_named(self._build_power_page(), "power")
         # Page 9: Package backup/restore
+        self._boot_step("Loading package tools…", 0.79)
         self._stack.add_named(self._build_packages_page(), "packages")
         # Page 10: History
+        self._boot_step("Loading history…", 0.83)
         self._stack.add_named(self._build_history_page(), "history")
         # Page 12: Update
+        self._boot_step("Loading updates…", 0.87)
         self._stack.add_named(self._build_update_page(), "update")
         # Page 11: Diagnostics
+        self._boot_step("Loading diagnostics…", 0.91)
         self._stack.add_named(self._build_diagnostics_page(), "diagnostics")
+        self._boot_step("Loading recovery…", 0.95)
         self._stack.add_named(self._build_recovery_page(), "recovery")
 
         # Task manager bar (bottom, always visible when task runs)
+        self._boot_step("Finishing up…", 0.97)
         self._task_bar = self._build_task_bar()
         root.append(self._task_bar)
 
@@ -3029,6 +3706,13 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._stack_overlay.add_overlay(self._terminal_fab)
 
         # Boot
+        self._install_shortcuts()
+        self._boot_step("Ready", 1.0)
+        self._booting = False
+        for deferred in self._boot_deferred:
+            GLib.idle_add(deferred)         # work that needs every page to exist
+        self._boot_deferred = []
+        self._boot_splash = None
         GLib.timeout_add(500, self._auto_check)
         GLib.idle_add(self._preload_icons)  # download app icons in background
         self.connect("close-request", self._on_close_request)
@@ -3139,8 +3823,9 @@ class NEXISWindow(Adw.ApplicationWindow):
 
         content_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         content_row.set_hexpand(True)
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         left.set_hexpand(True)
+        left.set_valign(Gtk.Align.CENTER)
         wm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         wm_row.set_halign(Gtk.Align.START)
         wm = Gtk.Label(label="NEXIS")
@@ -3149,35 +3834,38 @@ class NEXISWindow(Adw.ApplicationWindow):
         cursor.add_css_class("nexis-cursor"); cursor.set_halign(Gtk.Align.START)
         cursor.set_valign(Gtk.Align.END)
         wm_row.append(wm); wm_row.append(cursor)
-        tl = Gtk.Label(label="CACHY OS TOOLKIT")
-        tl.add_css_class("nexis-tagline"); tl.set_halign(Gtk.Align.START)
-        ver = Gtk.Label(label=f"v{NEXIS_APP_VERSION}")
-        ver.add_css_class("nexis-version"); ver.set_halign(Gtk.Align.START)
-        dev = Gtk.Label(label="DEV: yolarch / yolan")
-        dev.add_css_class("nexis-version"); dev.set_halign(Gtk.Align.START)
-        ig = Gtk.Label(label="IG: @z7.nv")
-        ig.add_css_class("nexis-version"); ig.set_halign(Gtk.Align.START)
-        left.append(wm_row); left.append(tl); left.append(ver); left.append(dev); left.append(ig)
+        # One compact line instead of four stacked ones (saves ~45px of height)
+        meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        meta_row.set_halign(Gtk.Align.START)
+        for index, (text, css_class) in enumerate((
+                ("CACHY OS TOOLKIT", "nexis-tagline"), (f"v{NEXIS_APP_VERSION}", "nexis-version"),
+                ("DEV: yolarch / yolan", "nexis-version"), ("IG: @z7.nv", "nexis-version"))):
+            if index:
+                dot = Gtk.Label(label="·"); dot.add_css_class("nexis-version")
+                meta_row.append(dot)
+            item = Gtk.Label(label=text); item.add_css_class(css_class)
+            meta_row.append(item)
+        left.append(wm_row); left.append(meta_row)
         content_row.append(left)
 
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
-                        spacing=6, halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
+        right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                        spacing=10, halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
 
         self.yay_badge = Gtk.Label(label="Checking yay…")
         self.yay_badge.add_css_class("badge-checking")
         right.append(self.yay_badge)
         chk = Gtk.Button(label="Re-check")
         chk.add_css_class("check-btn")
+        chk.set_tooltip_text("Check again whether yay (the AUR helper) is installed")
         chk.connect("clicked", lambda _: self._check_yay(show_popup=True))
         right.append(chk)
 
-        # ── About button (bottom-right of header) ──
+        # ── About button ──
         about_btn = Gtk.Button(label="ℹ")
         about_btn.add_css_class("about-btn")
         about_btn.set_tooltip_text("About & Uninstall")
         about_btn.connect("clicked", self._show_about_dialog)
-        about_btn.set_valign(Gtk.Align.END)
-        about_btn.set_halign(Gtk.Align.END)
+        about_btn.set_valign(Gtk.Align.CENTER)
         right.append(about_btn)
 
         content_row.append(right)
@@ -3207,12 +3895,19 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._sudo_entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
         self._sudo_entry.set_input_hints(Gtk.InputHints.NO_SPELLCHECK | Gtk.InputHints.PRIVATE)
         self._sudo_entry.connect("activate", self._on_sudo_submit)
+        self._sudo_entry.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic")
+        self._sudo_entry.set_icon_tooltip_text(
+            Gtk.EntryIconPosition.SECONDARY, "Show / hide password")
+        self._sudo_entry.connect(
+            "icon-press",
+            lambda e, _pos: e.set_visibility(not e.get_visibility()))
 
         self._sudo_auth_btn = Gtk.Button(label="Authenticate")
         self._sudo_auth_btn.add_css_class("sudo-btn")
         self._sudo_auth_btn.connect("clicked", self._on_sudo_submit)
 
-        self._sudo_status = Gtk.Label(label="")
+        self._sudo_status = Gtk.Label(label="🔒  Actions unlock after you authenticate")
         self._sudo_status.add_css_class("sudo-label")
         self._sudo_status.set_hexpand(True)
         self._sudo_status.set_halign(Gtk.Align.END)
@@ -3515,18 +4210,10 @@ class NEXISWindow(Adw.ApplicationWindow):
         ).start()
 
     def _uninstall_sudo_verify_thread(self, password):
-        try:
-            proc = subprocess.run(
-                ["sudo", "-v", "-S"],
-                input=password + "\n",
-                capture_output=True, text=True, timeout=15,
-            )
-            ok = proc.returncode == 0
-        except subprocess.TimeoutExpired:
-            ok = False
-        GLib.idle_add(self._apply_uninstall_sudo_result, ok)
+        ok, detail = self._verify_sudo_password(password)
+        GLib.idle_add(self._apply_uninstall_sudo_result, ok, detail)
 
-    def _apply_uninstall_sudo_result(self, ok):
+    def _apply_uninstall_sudo_result(self, ok, detail=""):
         self._uninstall_sudo_spinner.stop()
         self._uninstall_sudo_spinner.set_visible(False)
         self._uninstall_sudo_entry.set_text("")
@@ -3534,7 +4221,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._uninstall_sudo_entry.set_visible(True)  # restore for next use
 
         if ok:
-            # Register with the main sudo session so _run_in_terminal reuses it.
+            # Register with the main sudo session so terminal actions reuse it.
             self.sudo_ok = True
             self._ever_authed = True
             self._sudo_status.set_label("✔  Authenticated")
@@ -3550,7 +4237,10 @@ class NEXISWindow(Adw.ApplicationWindow):
                 self._uninstall_pending_action()
                 self._uninstall_pending_action = None
         else:
-            self._uninstall_err_lbl.set_label("❌ Wrong password — try again")
+            short_detail = " ".join((detail or "").split())[:160]
+            self._uninstall_err_lbl.set_label(
+                "❌ Authentication failed" +
+                (f": {short_detail}" if short_detail else " — try again"))
             self._uninstall_err_lbl.set_visible(True)
             self._uninstall_continue_btn.set_sensitive(False)
             GLib.idle_add(self._uninstall_sudo_entry.grab_focus)
@@ -3615,13 +4305,13 @@ class NEXISWindow(Adw.ApplicationWindow):
             self._sudo_req_overlay.set_visible(True)
             GLib.timeout_add(120, self._clear_popup_text_selection, self._sudo_req_overlay)
             # Focus the sudo entry so user can type immediately
-            GLib.idle_add(self._sudo_entry.grab_focus)
+            GLib.idle_add(lambda: (self._sudo_entry.grab_focus(), False)[1])
 
     def _dismiss_sudo_overlay(self, _=None):
         """Hide the sudo-required overlay."""
         if hasattr(self, "_sudo_req_overlay"):
             self._sudo_req_overlay.set_visible(False)
-        GLib.idle_add(self._sudo_entry.grab_focus)
+        GLib.idle_add(lambda: (self._sudo_entry.grab_focus(), False)[1])
 
     def _build_yay_overlay(self):
         """Full-screen overlay that blocks all interaction until yay is ready."""
@@ -3647,6 +4337,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         title = Gtk.Label(label="yay is required")
         title.add_css_class("yay-overlay-title")
         title.set_halign(Gtk.Align.CENTER)
+        self._yay_overlay_title = title
 
         body = Gtk.Label(
             label="yay (AUR helper) must be installed\n"
@@ -3657,10 +4348,13 @@ class NEXISWindow(Adw.ApplicationWindow):
         body.add_css_class("yay-overlay-body")
         body.set_halign(Gtk.Align.CENTER)
         body.set_justify(Gtk.Justification.CENTER)
+        body.set_wrap(True); body.set_max_width_chars(58)
+        self._yay_overlay_body = body
 
         arrow = Gtk.Label(label="↑  Click  \"Install yay\"  in the top-right corner  ↑")
         arrow.add_css_class("yay-overlay-arrow")
         arrow.set_halign(Gtk.Align.CENTER)
+        self._yay_overlay_arrow = arrow
 
         install_btn = Gtk.Button(label="Install yay now")
         install_btn.add_css_class("yay-overlay-btn")
@@ -3668,18 +4362,28 @@ class NEXISWindow(Adw.ApplicationWindow):
         install_btn.connect("clicked", self._on_install_yay)
         self._yay_overlay_install_btn = self._gate_sudo_button(install_btn)
 
+        skip_btn = Gtk.Button(label="Continue without yay (limited mode)")
+        skip_btn.add_css_class("yay-overlay-skip")
+        skip_btn.set_halign(Gtk.Align.CENTER)
+        skip_btn.connect("clicked", self._on_limited_mode)
+        self._yay_overlay_skip_btn = skip_btn
+
         box.append(icon)
         box.append(title)
         box.append(body)
         box.append(arrow)
         box.append(install_btn)
+        box.append(skip_btn)
         center.append(box)
         overlay.append(center)
         self._make_popup_text_selectable(overlay)
         return overlay
 
     def _require_sudo(self) -> bool:
-        """Require one initial sudo -v check; later expiry is handled by askpass."""
+        """Require this app's auth flag; each sudo command handles ticket expiry."""
+        # Do not probe with `sudo -n -v` here. Sudo may scope timestamps to a
+        # particular TTY, while the auth bar and command runner use different
+        # PTYs. A valid password can therefore appear invalid to that probe.
         if self.sudo_ok:
             return True
         self._show_sudo_required_overlay()
@@ -3730,12 +4434,54 @@ class NEXISWindow(Adw.ApplicationWindow):
     def _lock_ui(self):
         """Block all content — overlay covers only the stack, sudo bar stays usable."""
         self._ui_locked = True
+        focus = self.get_focus()
+        if focus is not None and focus.is_ancestor(self._tab_row_widget):
+            self.set_focus(None)        # don't disable a widget that still holds the focus
         self._tab_row_widget.set_sensitive(False)
+        self._configure_yay_overlay()
         self._yay_overlay_widget.set_visible(True)
         GLib.timeout_add(120, self._clear_popup_text_selection, self._yay_overlay_widget)
-        # Also show sudo warning if not yet authenticated
-        if not self.sudo_ok:
+        # Also show sudo warning if not yet authenticated (it talks about installing
+        # yay, which is pointless on a system without pacman)
+        if not self.sudo_ok and self._pacman_available:
             self._show_sudo_warning(True)
+
+    def _configure_yay_overlay(self):
+        """Word the 'yay is required' screen for this machine."""
+        if self._pacman_available:
+            self._yay_overlay_title.set_label("yay is required")
+            self._yay_overlay_body.set_label(
+                "yay (AUR helper) must be installed to install and update apps.\n\n"
+                "1. Enter your sudo password above\n"
+                "2. Click \"Install yay\" in the top-right corner\n\n"
+                "Or continue without it: display, power, services, diagnostics and\n"
+                "other system tools still work, and app features stay switched off.")
+            self._yay_overlay_arrow.set_visible(True)
+            self._yay_overlay_install_btn.set_visible(True)
+        else:
+            self._yay_overlay_title.set_label("This isn't an Arch-based system")
+            self._yay_overlay_body.set_label(
+                "NEXIS is built for CachyOS and other Arch-based systems, and the\n"
+                "package manager (pacman) was not found on this computer.\n\n"
+                "Installing apps, updates and package-based fixes are unavailable here.\n"
+                "The rest of the toolkit (display, power, services, diagnostics,\n"
+                "history) still works. Features that need a missing tool will tell\n"
+                "you what to install.")
+            self._yay_overlay_arrow.set_visible(False)
+            self._yay_overlay_install_btn.set_visible(False)
+
+    def _on_limited_mode(self, _btn=None):
+        """Let the user in without yay: package features stay off, the rest works."""
+        self._limited_mode = True
+        self._unlock_ui()
+        self._yay_banner.set_visible(self._pacman_available)
+        self.yay_badge.set_label("  limited mode" if self._pacman_available else "  no pacman")
+        self._term_write(
+            "Limited mode: app install/update features are off"
+            + (" until yay is installed" if self._pacman_available else " (pacman not found)")
+            + ". Everything else works.\n", "info")
+        self._term_write("$ ", "prompt")
+        self._refresh_package_action_sensitivity()
 
     def _unlock_ui(self):
         """Hide overlay and reveal the full UI."""
@@ -3854,7 +4600,6 @@ class NEXISWindow(Adw.ApplicationWindow):
                 ("screen",   "🖥️  Screen"),
             ]),
             ("TOOLS", [
-                ("update",      "🔄  Update Apps"),
                 ("packages",    "💾  Packages"),
                 ("history",     "📋  History"),
                 ("diagnostics", "🩺  Diagnostics"),
@@ -3871,16 +4616,42 @@ class NEXISWindow(Adw.ApplicationWindow):
         apps_group_lbl.set_halign(Gtk.Align.START)
         sidebar.append(apps_group_lbl)
 
-        apps_title = Gtk.Label(label="Apps")
-        apps_title.add_css_class("sidebar-section-title")
-        apps_title.set_halign(Gtk.Align.START)
-        sidebar.append(apps_title)
+        # "Apps" is a normal page link like the others. Its categories are chips above the
+        # app list (built here, placed by the Apps page), so the sidebar is only ever the
+        # ten page links and never needs scrolling.
+        apps_btn = Gtk.Button(label="📦  Apps")
+        apps_btn.add_css_class("sidebar-btn")
+        apps_btn.set_halign(Gtk.Align.FILL)
+        apps_inner = apps_btn.get_child()
+        if isinstance(apps_inner, Gtk.Label):
+            apps_inner.set_halign(Gtk.Align.START); apps_inner.set_xalign(0.0)
+        apps_btn.connect("clicked", lambda _b: self._switch_tab("main"))
+        sidebar.append(apps_btn)
+        self._tab_btns["main"] = apps_btn
 
-        all_btn = self._make_category_btn("all", "All")
-        sidebar.append(all_btn)
+        # Updating apps belongs with installing them
+        update_btn = Gtk.Button(label="🔄  Update Apps")
+        update_btn.add_css_class("sidebar-btn")
+        update_btn.set_halign(Gtk.Align.FILL)
+        update_inner = update_btn.get_child()
+        if isinstance(update_inner, Gtk.Label):
+            update_inner.set_halign(Gtk.Align.START); update_inner.set_xalign(0.0)
+        update_btn.connect("clicked", lambda _b: self._switch_tab("update"))
+        sidebar.append(update_btn)
+        self._tab_btns["update"] = update_btn
+
+        self._category_chips = Gtk.FlowBox()
+        self._category_chips.add_css_class("cat-chip-row")
+        self._category_chips.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._category_chips.set_homogeneous(False)
+        self._category_chips.set_max_children_per_line(14)
+        self._category_chips.set_row_spacing(6); self._category_chips.set_column_spacing(6)
+        self._category_chips.set_halign(Gtk.Align.FILL)
+        self._category_chips.set_hexpand(True)
+        self._category_chips.set_valign(Gtk.Align.START)
+        self._category_chips.append(self._make_category_btn("all", "All"))
         for cat in APP_CATEGORIES:
-            btn = self._make_category_btn(cat["id"], cat["name"])
-            sidebar.append(btn)
+            self._category_chips.append(self._make_category_btn(cat["id"], cat["name"]))
 
         tabs = []
         for group_label, items in groups:
@@ -3911,19 +4682,25 @@ class NEXISWindow(Adw.ApplicationWindow):
         ver_lbl.set_margin_bottom(10)
         sidebar.append(ver_lbl)
 
+        # Tooltips that also teach the keyboard shortcuts (Ctrl+1 … Ctrl+0)
+        for number, page_id in enumerate(self._PAGE_ORDER, start=1):
+            button = self._tab_btns.get(page_id)
+            if button is not None:
+                name = button.get_label().strip().split("  ", 1)[-1]
+                button.set_tooltip_text(f"{name}   (Ctrl+{number % 10})")
+
         self._switch_tab("main")
         self._set_active_category("all")
         return sidebar
 
+    # Order used by the Ctrl+1 … Ctrl+0 shortcuts (same as the sidebar, top to bottom)
+    _PAGE_ORDER = ("main", "update", "advanced", "system", "power", "screen",
+                   "packages", "history", "diagnostics", "recovery")
+
     def _make_category_btn(self, cat_id, label):
         btn = Gtk.Button(label=label)
-        btn.add_css_class("sidebar-btn")
-        btn.add_css_class("sidebar-btn-sub")
-        btn.set_halign(Gtk.Align.FILL)
-        inner_lbl = btn.get_child()
-        if isinstance(inner_lbl, Gtk.Label):
-            inner_lbl.set_halign(Gtk.Align.START)
-            inner_lbl.set_xalign(0.0)
+        btn.add_css_class("cat-chip")
+        btn.set_tooltip_text("Show only this category" if cat_id != "all" else "Show every app")
         btn.connect("clicked", lambda b, c=cat_id: self._on_category_clicked(c))
         self._cat_btns[cat_id] = btn
         return btn
@@ -3935,9 +4712,9 @@ class NEXISWindow(Adw.ApplicationWindow):
     def _set_active_category(self, cat_id):
         self._apps_active_category = cat_id
         for cid, btn in self._cat_btns.items():
-            btn.remove_css_class("sidebar-btn-active")
+            btn.remove_css_class("cat-chip-active")
             if cid == cat_id:
-                btn.add_css_class("sidebar-btn-active")
+                btn.add_css_class("cat-chip-active")
         if hasattr(self, "_apps_grid"):
             self._apps_grid.invalidate_filter()
             self._update_apps_section_title()
@@ -3962,7 +4739,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._gsearch_entry = Gtk.SearchEntry()
         self._gsearch_entry.add_css_class("global-search-entry")
         self._gsearch_entry.set_hexpand(True)
-        self._gsearch_entry.set_placeholder_text("Search everything…")
+        self._gsearch_entry.set_placeholder_text("Search everything…  (Ctrl+K)")
         # Same fix as the old apps-only search box: don't let SearchEntry
         # swallow every keystroke app-wide (breaks the sudo password field).
         self._gsearch_entry.set_key_capture_widget(None)
@@ -4379,6 +5156,13 @@ class NEXISWindow(Adw.ApplicationWindow):
                 import tempfile
                 config_dir = os.path.dirname(config_path)
                 os.makedirs(config_dir, mode=0o700, exist_ok=True)
+                # Never silently destroy an existing picom setup: keep one backup
+                # of the original (not overwritten on later runs).
+                backup_path = config_path + ".nexis-backup"
+                if os.path.isfile(config_path) and not os.path.lexists(backup_path):
+                    shutil.copy2(config_path, backup_path)
+                    self._term_write(
+                        f"Existing picom.conf saved to {backup_path}\n", "info")
                 fd, temporary = tempfile.mkstemp(prefix=".picom.conf-", dir=config_dir)
                 try:
                     os.fchmod(fd, 0o644)
@@ -4422,6 +5206,50 @@ class NEXISWindow(Adw.ApplicationWindow):
             self._yay_noninteractive_argv(["-S", "--needed", "picom"]),
             on_done=package_done)
 
+    @staticmethod
+    def _best_refresh_modes(xrandr_text):
+        """Pick, for each connected display, its highest refresh rate *at the
+        resolution it is already using* (xrandr marks it with '*'; if nothing is
+        marked, its preferred '+' mode, then the first listed one).
+
+        The old logic took the highest rate across every resolution, so a screen
+        running 1920x1080 @ 60 Hz could be switched to 1280x720 just because that
+        mode offers 144 Hz.
+        """
+        displays = {}
+        current_output = None
+        for line in xrandr_text.splitlines():
+            match = re.match(r"^(\S+) connected(?:\s|$)", line)
+            if match:
+                current_output = match.group(1)
+                displays[current_output] = []
+                continue
+            if re.match(r"^\S+ disconnected(?:\s|$)", line):
+                current_output = None
+                continue
+            if current_output is None:
+                continue
+            mode_match = re.match(r"^\s+(\d+x\d+)\s+(.+)$", line)   # skips interlaced "…i" modes
+            if not mode_match:
+                continue
+            rates, in_use, preferred = [], False, False
+            for token in mode_match.group(2).split():
+                rate_match = re.fullmatch(r"(\d+(?:\.\d+)?)([*+i]*)", token)
+                if rate_match:
+                    rates.append(float(rate_match.group(1)))
+                    in_use = in_use or "*" in rate_match.group(2)
+                    preferred = preferred or "+" in rate_match.group(2)
+            if rates:
+                displays[current_output].append((mode_match.group(1), max(rates), in_use, preferred))
+        best = {}
+        for name, modes in displays.items():
+            if not modes:
+                continue
+            chosen = (next((m for m in modes if m[2]), None)
+                      or next((m for m in modes if m[3]), None) or modes[0])
+            best[name] = (chosen[0], chosen[1])
+        return best
+
     def _run_max_refresh_rate(self, btn):
         operation_id = self._operation_manager.start("display_mode_query", read_only=True)
         if operation_id is None:
@@ -4440,32 +5268,7 @@ class NEXISWindow(Adw.ApplicationWindow):
                 if result.returncode != 0:
                     raise RuntimeError(result.stderr.strip() or
                                        f"xrandr exited with status {result.returncode}")
-                outputs = []
-                current_output = None
-                for line in result.stdout.splitlines():
-                    output_match = re.match(r"^(\S+) connected(?:\s|$)", line)
-                    if output_match:
-                        current_output = output_match.group(1)
-                        continue
-                    if re.match(r"^\S+ disconnected(?:\s|$)", line):
-                        current_output = None
-                        continue
-                    if current_output is None:
-                        continue
-                    mode_match = re.match(r"^\s+(\d+x\d+)\s+(.+)$", line)
-                    if not mode_match:
-                        continue
-                    rates = []
-                    for token in mode_match.group(2).split():
-                        rate_match = re.fullmatch(r"(\d+(?:\.\d+)?)(?:[*+i]+)?", token)
-                        if rate_match:
-                            rates.append(float(rate_match.group(1)))
-                    if rates:
-                        outputs.append((current_output, mode_match.group(1), max(rates)))
-                best = {}
-                for output_name, mode, rate in outputs:
-                    if output_name not in best or rate > best[output_name][1]:
-                        best[output_name] = (mode, rate)
+                best = self._best_refresh_modes(result.stdout)
                 commands = [["xrandr", "--output", output_name, "--mode", mode,
                              "--rate", f"{rate:g}"]
                             for output_name, (mode, rate) in best.items()]
@@ -4917,10 +5720,14 @@ class NEXISWindow(Adw.ApplicationWindow):
         search_row.append(self._search_entry)
         search_row.append(clear_btn)
         sec.append(search_row)
+        sec.append(self._category_chips)        # category filter chips (built with the sidebar)
 
         # ── App grid ──────────────────────────────────────────────────────────
         self._apps_grid = Gtk.FlowBox()
-        self._apps_grid.set_max_children_per_line(2); self._apps_grid.set_min_children_per_line(1)
+        # One fixed column. With "up to 2 per line" GTK picked 2 columns on the
+        # first layout pass (before real widths are known) and then reflowed to
+        # 1 wider column, which showed as a visible jump right after launch.
+        self._apps_grid.set_max_children_per_line(1); self._apps_grid.set_min_children_per_line(1)
         self._apps_grid.set_selection_mode(Gtk.SelectionMode.NONE)
         self._apps_grid.set_row_spacing(8); self._apps_grid.set_column_spacing(8)
         self._apps_grid.set_homogeneous(True)
@@ -5624,6 +6431,10 @@ class NEXISWindow(Adw.ApplicationWindow):
             path_lbl = Gtk.Label(label=entry["path"])
             path_lbl.add_css_class("sfi-file-path"); path_lbl.set_halign(Gtk.Align.START)
             path_lbl.set_wrap(True)
+            text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            text_box.set_hexpand(True)
+            pkg_lbl = Gtk.Label(label=entry["pkg"])
+            pkg_lbl.add_css_class("sfi-pkg-name"); pkg_lbl.set_halign(Gtk.Align.START)
             text_box.append(pkg_lbl); text_box.append(path_lbl)
             row.append(cb); row.append(text_box)
             body.append(row)
@@ -5652,6 +6463,7 @@ class NEXISWindow(Adw.ApplicationWindow):
             cb.set_active(False)  # user picks what to repair — nothing pre-selected
             cb.set_valign(Gtk.Align.START)
             checkboxes.append((cb, entry["pkg"], "modified"))
+            warn_icon = Gtk.Label(label="⚠")
             warn_icon.add_css_class("sfi-lock-icon"); warn_icon.set_valign(Gtk.Align.START)
             text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             text_box.set_hexpand(True)
@@ -5950,7 +6762,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         sec.append(grid)
 
         # Auto-detect on first build of this section
-        GLib.idle_add(self._detect_gpu)
+        self._defer_until_ready(self._detect_gpu)
         return sec
 
     def _make_driver_card(self, drv):
@@ -6384,7 +7196,7 @@ class NEXISWindow(Adw.ApplicationWindow):
             grid.append(self._make_service_card(svc))
         sec.append(grid)
 
-        GLib.idle_add(self._refresh_services)
+        self._defer_until_ready(self._refresh_services)
         return sec
 
     def _make_service_card(self, svc):
@@ -6528,7 +7340,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._term_revealer.set_reveal_child(True)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        body.set_size_request(-1, 150)   # fixed height — shared panel, not full-page
+        body.set_size_request(-1, 112)   # compact shared panel: leaves room for the page content
 
         # Output panel
         panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -6555,7 +7367,7 @@ class NEXISWindow(Adw.ApplicationWindow):
             ("info",     "#5eb3c7", 700),
             ("prompt",   "#e8a54b", 700),
             ("cmd_echo", "#e8a54b", 400),
-            ("dim",      "#3a3f46", 400),
+            ("dim",      "#7d848c", 400),
         ]:
             self.term_buf.create_tag(name, foreground=color, weight=weight)
 
@@ -6603,7 +7415,7 @@ class NEXISWindow(Adw.ApplicationWindow):
                 "request_id = uuid.uuid4().hex\n"
                 "prompt = (sys.argv[1] if len(sys.argv) > 1 else 'Password required')\n"
                 "prompt = prompt.encode('utf-8', 'replace')[:2048].decode('utf-8', 'ignore')\n"
-                "s.sendall((json.dumps({'id': request_id, 'prompt': prompt}, ensure_ascii=False) + '\\n').encode('utf-8'))\n"
+                "s.sendall((json.dumps({'id': request_id, 'prompt': prompt, 'ppid': os.getppid()}, ensure_ascii=False) + '\\n').encode('utf-8'))\n"
                 "data = bytearray()\n"
                 "while b'\\n' not in data and len(data) <= 8192:\n"
                 "    part = s.recv(min(1024, 8193 - len(data)))\n"
@@ -6657,6 +7469,13 @@ class NEXISWindow(Adw.ApplicationWindow):
                             or not re.fullmatch(r"[0-9a-f]{32}", request_id)
                             or not isinstance(prompt, str) or len(prompt) > 2048):
                         raise ValueError("invalid askpass request")
+                    ppid = request.get("ppid")
+                    auto_password = self._askpass_auto_answer(ppid if isinstance(ppid, int) else None)
+                    if auto_password is not None:
+                        conn.sendall(json.dumps(
+                            {"id": request_id, "status": "ok", "password": auto_password},
+                            separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n")
+                        continue
                     answer = {"id": request_id, "status": "cancel", "password": "",
                               "finished": False, "lock": threading.Lock()}
                     ready = threading.Event()
@@ -6705,6 +7524,68 @@ class NEXISWindow(Adw.ApplicationWindow):
                         ConnectionError):
                     pass
 
+    # ── sudo session password (answers sudo's per-step prompts) ───────────────────
+    _SUDO_IDLE_SECONDS = 30 * 60
+
+    def _store_sudo_secret(self, password):
+        with self._sudo_secret_lock:
+            self._wipe_sudo_secret_locked()
+            self._sudo_secret = bytearray(password.encode("utf-8"))
+            self._sudo_last_auto = None
+            self._sudo_secret_used = time.monotonic()
+        if not self._sudo_idle_timer:
+            self._sudo_idle_timer = GLib.timeout_add_seconds(60, self._sudo_idle_check)
+
+    def _wipe_sudo_secret_locked(self):
+        if self._sudo_secret is not None:
+            for index in range(len(self._sudo_secret)):
+                self._sudo_secret[index] = 0
+        self._sudo_secret = None
+        self._sudo_last_auto = None
+
+    def _wipe_sudo_secret(self):
+        with self._sudo_secret_lock:
+            self._wipe_sudo_secret_locked()
+
+    def _askpass_auto_answer(self, ppid):
+        """The session password for a sudo prompt, or None to show the popup.
+
+        Called from the askpass server thread. If the same sudo process asks again
+        right after being answered, sudo rejected the password: forget it, send the
+        bar back to its unlocked state and let the popup handle this request.
+        """
+        with self._sudo_secret_lock:
+            if self._sudo_secret is None:
+                return None
+            now = time.monotonic()
+            last = self._sudo_last_auto
+            rejected = (ppid is not None and last is not None
+                        and last[0] == ppid and now - last[1] < 15)
+            if not rejected:
+                self._sudo_last_auto = (ppid, now)
+                self._sudo_secret_used = now
+                return self._sudo_secret.decode("utf-8")
+            self._wipe_sudo_secret_locked()
+        GLib.idle_add(self._sudo_secret_rejected)
+        return None
+
+    def _sudo_secret_rejected(self):
+        self._reset_sudo_bar("Password was not accepted — enter it again.")
+        return GLib.SOURCE_REMOVE
+
+    def _sudo_idle_check(self):
+        with self._sudo_secret_lock:
+            has_secret = self._sudo_secret is not None
+            idle = time.monotonic() - self._sudo_secret_used
+        if not has_secret:
+            self._sudo_idle_timer = 0
+            return GLib.SOURCE_REMOVE
+        if idle >= self._SUDO_IDLE_SECONDS and not self._running:
+            self._sudo_idle_timer = 0
+            self._reset_sudo_bar("Locked after 30 minutes of inactivity — enter your password again.")
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
     @staticmethod
     def _recv_askpass_frame(conn, max_bytes):
         data = bytearray()
@@ -6728,26 +7609,34 @@ class NEXISWindow(Adw.ApplicationWindow):
             # NEXIS runs one terminal task at a time; refuse overlapping asks safely.
             ready.set()
             return False
-        dialog = Adw.Window(transient_for=self, modal=True, title="Sudo session expired")
+        dialog = Adw.Window(transient_for=self, modal=True, title="Sudo password needed")
+        self._prepare_popup_window(dialog)
         dialog.set_default_size(420, -1)
         dialog.set_decorated(False)
         dialog.set_resizable(False)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.set_margin_top(22); box.set_margin_bottom(22)
         box.set_margin_start(22); box.set_margin_end(22)
-        title = Gtk.Label(label="Sudo access expired. Re-enter your password to resume this task.")
+        title = Gtk.Label(label="Sudo needs your password for this step")
         title.add_css_class("heading")
         title.set_selectable(True)
+        title.set_wrap(True)
+        title.set_xalign(0)
         detail = Gtk.Label(
-            label="Enter your sudo password here and the task will continue.\n\n"
+            label="This step needs your sudo password. Enter it once in the "
+                  "password bar at the top and NEXIS reuses it for every later step "
+                  "(for example Update All), so you are not asked each time.\n\n"
+                  "Entering it here only covers this one step.\n\n"
                   f"{prompt or 'Sudo authentication is required.'}"
         )
         detail.set_wrap(True)
         detail.set_xalign(0)
         detail.set_selectable(True)
-        entry = Gtk.PasswordEntry()
+        entry = Gtk.Entry()
+        entry.set_visibility(False)
         entry.set_placeholder_text("sudo password")
-        entry.set_show_peek_icon(True)
+        entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        entry.set_input_hints(Gtk.InputHints.NO_SPELLCHECK | Gtk.InputHints.PRIVATE)
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         row.set_halign(Gtk.Align.END)
         cancel = Gtk.Button(label="Cancel")
@@ -6804,6 +7693,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         if self._sudo_askpass_stopped.is_set():
             return
         self._sudo_askpass_stopped.set()
+        self._wipe_sudo_secret()
         if self._sudo_askpass_dialog is not None:
             self._sudo_askpass_dialog.close()
             self._sudo_askpass_dialog = None
@@ -6823,6 +7713,51 @@ class NEXISWindow(Adw.ApplicationWindow):
                            timeout=3)
         except Exception:
             pass
+
+    def _defer_until_ready(self, fn):
+        """Run fn on the main loop once the window has finished building.
+
+        Builders used to schedule these with GLib.idle_add directly, which is
+        only safe while construction is one uninterrupted block. Now the
+        loading screen keeps the main loop turning during construction, so
+        anything that touches other pages must wait until everything exists.
+        """
+        if getattr(self, "_booting", False):
+            self._boot_deferred.append(fn)
+        else:
+            GLib.idle_add(fn)
+
+    def _boot_step(self, text, fraction):
+        splash = getattr(self, "_boot_splash", None)
+        if splash is not None:
+            try:
+                splash.step(text, fraction)
+            except Exception:
+                self._boot_splash = None
+
+    def _focus_global_search(self):
+        if self._tab_row_widget.get_sensitive():
+            self._gsearch_entry.grab_focus()
+            self._gsearch_entry.select_region(0, -1)
+
+    def _install_shortcuts(self):
+        """Ctrl+K / Ctrl+F: search • Ctrl+1 … Ctrl+0: pages • Ctrl+T: terminal."""
+        controller = Gtk.ShortcutController()
+        controller.set_scope(Gtk.ShortcutScope.GLOBAL)
+
+        def add(accelerator, action):
+            trigger = Gtk.ShortcutTrigger.parse_string(accelerator)
+            controller.add_shortcut(Gtk.Shortcut.new(
+                trigger, Gtk.CallbackAction.new(lambda _w, _a, fn=action: (fn(), True)[1])))
+
+        add("<Control>k", self._focus_global_search)
+        add("<Control>f", self._focus_global_search)
+        add("<Control>t", lambda: self._on_toggle_terminal(None))
+        for number, page_id in enumerate(self._PAGE_ORDER, start=1):
+            add(f"<Control>{number % 10}",
+                lambda pid=page_id: self._switch_tab(pid)
+                if self._tab_row_widget.get_sensitive() else None)
+        self.add_controller(controller)
 
     def _on_close_request(self, *_):
         active = self._operation_manager.active_operations()
@@ -6851,6 +7786,8 @@ class NEXISWindow(Adw.ApplicationWindow):
         GLib.idle_add(self._scroll_term)
 
     def _scroll_term(self):
+        if not hasattr(self, "_term_scroll"):
+            return False        # terminal not built yet (still starting up)
         adj = self._term_scroll.get_vadjustment()
         adj.set_value(adj.get_upper() - adj.get_page_size())
 
@@ -7168,6 +8105,61 @@ class NEXISWindow(Adw.ApplicationWindow):
 
         self._start_tracked_worker(worker, name="nexis-interactive-command")
 
+    # Arch package that provides a command (shown when a command is not installed).
+    _COMMAND_PACKAGES = {
+        "nmcli": "networkmanager", "xrandr": "xorg-xrandr", "lspci": "pciutils",
+        "lsusb": "usbutils", "bluetoothctl": "bluez-utils", "rfkill": "util-linux",
+        "findmnt": "util-linux", "lsblk": "util-linux", "dmesg": "util-linux",
+        "systemctl": "systemd", "journalctl": "systemd", "timedatectl": "systemd",
+        "hostnamectl": "systemd", "localectl": "systemd", "bootctl": "systemd",
+        "udevadm": "systemd", "mkinitcpio": "mkinitcpio", "grub-mkconfig": "grub",
+        "efibootmgr": "efibootmgr", "modprobe": "kmod", "lsmod": "kmod",
+        "picom": "picom", "tlp": "tlp", "sensors": "lm_sensors",
+        "pactl": "libpulse", "wpctl": "wireplumber", "git": "git",
+        "makepkg": "base-devel", "flatpak": "flatpak", "ip": "iproute2",
+        "timeshift": "timeshift", "auto-cpufreq": "auto-cpufreq (AUR)",
+        "pacman": "pacman (Arch-based systems only)", "yay": "yay (AUR helper)",
+        "sudo": "sudo", "python3": "python",
+    }
+
+    @staticmethod
+    def _program_of(args):
+        """The program a command will actually run (skipping sudo / env wrappers)."""
+        i = 0
+        if args and args[0] == "sudo":
+            i = 1
+            while i < len(args) and args[i].startswith("-"):
+                i += 2 if args[i] in ("-u", "-g", "-p", "-C", "-D", "-h", "-r", "-t", "-T", "-U") else 1
+        if i < len(args) and args[i] == "env":
+            i += 1
+            while i < len(args) and ("=" in args[i] or args[i].startswith("-")):
+                i += 1
+        return args[i] if i < len(args) else None
+
+    def _missing_program_message(self, args):
+        """None if the command can run, else a friendly 'install X' explanation."""
+        wanted = ["sudo"] if args and args[0] == "sudo" else []
+        wanted.append(self._program_of(args))
+        for program in wanted:
+            if not program:
+                continue
+            found = (os.access(program, os.X_OK) if os.path.isabs(program)
+                     else shutil.which(program) is not None)
+            if found:
+                continue
+            base = os.path.basename(program)
+            package = self._COMMAND_PACKAGES.get(base)
+            text = f"[Can't run this: '{base}' is not installed on this computer.]\n"
+            if package and self._pacman_available:
+                text += (f"Install it with:  sudo pacman -S {package.split(' ')[0]}\n"
+                         if "(" not in package else f"It comes from: {package}\n")
+            elif package:
+                text += f"Install the package that provides it (on Arch it is called: {package}).\n"
+            else:
+                text += "Install the package that provides it with your package manager, then try again.\n"
+            return text
+        return None
+
     def _run_internal_command(self, argv, on_done=None, *, cwd=None, env_overrides=None):
         """Run an internal Nexis command with argument-array semantics and no shell."""
         if (not isinstance(argv, (list, tuple)) or not argv
@@ -7191,6 +8183,13 @@ class NEXISWindow(Adw.ApplicationWindow):
                        or not isinstance(v, str) or "\x00" in v
                        for k, v in env_overrides.items())):
             self._term_write("[internal command rejected: invalid environment overrides]\n", "err")
+            if on_done:
+                on_done(False)
+            return
+        missing = self._missing_program_message(args)
+        if missing:
+            self._term_write(missing, "err")
+            self._term_write("$ ", "prompt")
             if on_done:
                 on_done(False)
             return
@@ -7316,38 +8315,105 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._sudo_status.remove_css_class("sudo-label-ok")
         self._sudo_status.remove_css_class("sudo-label-err")
         self._sudo_status.add_css_class("sudo-label")
+        self.set_focus(None)
         self._sudo_entry.set_sensitive(False)
         self._sudo_auth_btn.set_sensitive(False)
         self._sudo_spinner.set_visible(True)
         self._sudo_spinner.start()
         threading.Thread(target=self._sudo_auth_thread, args=(password,), daemon=True).start()
 
-    def _sudo_auth_thread(self, password):
+    @staticmethod
+    def _verify_sudo_password(password, timeout=15):
+        """Validate sudo on a controlling PTY in an isolated helper process."""
+        import sys
+        helper = (
+            "import os,pty,select,signal,sys,termios,time\n"
+            "password=sys.stdin.buffer.readline(8193)\n"
+            "if len(password)>8192: raise SystemExit(2)\n"
+            "if password.endswith(b'\\n'): password=password[:-1]\n"
+            "prompt=b'NEXIS_SUDO_AUTH_PROMPT:'\n"
+            "env=os.environ.copy(); env.pop('SUDO_ASKPASS',None); env.pop('NEXIS_SUDO_ASKPASS_SOCKET',None)\n"
+            "pid,fd=pty.fork()\n"
+            "if pid==0:\n"
+            " try:\n"
+            "  attrs=termios.tcgetattr(0); attrs[3]&=~termios.ECHO; termios.tcsetattr(0,termios.TCSANOW,attrs)\n"
+            "  os.execvpe('sudo',['sudo','-S','-p',prompt.decode('ascii'),'-v'],env)\n"
+            " except Exception: os._exit(127)\n"
+            "def stop():\n"
+            " # sudo runs setuid-root, so kill() from the user may be refused (EPERM).\n"
+            " # Hanging up the pty always reaches it; never block on waitpid.\n"
+            " try: os.close(fd)\n"
+            " except OSError: pass\n"
+            " for sig in (signal.SIGTERM,signal.SIGKILL):\n"
+            "  try: os.kill(pid,sig)\n"
+            "  except OSError: pass\n"
+            "  for _ in range(40):\n"
+            "   try: w,_s=os.waitpid(pid,os.WNOHANG)\n"
+            "   except ChildProcessError: return\n"
+            "   if w==pid: return\n"
+            "   time.sleep(0.05)\n"
+            "deadline=time.monotonic()+16; transcript=bytearray(); sent=0; status=None\n"
+            "while status is None:\n"
+            " remaining=deadline-time.monotonic()\n"
+            " if remaining<=0:\n"
+            "  stop()\n"
+            "  print('FAIL\\nsudo authentication timed out'); raise SystemExit(0)\n"
+            " readable,_,_=select.select([fd],[],[],min(0.15,remaining))\n"
+            " if readable:\n"
+            "  try: chunk=os.read(fd,4096)\n"
+            "  except OSError: chunk=b''\n"
+            "  if chunk:\n"
+            "   transcript.extend(chunk)\n"
+            "   count=transcript.count(prompt)\n"
+            "   if sent<1 and count>=1: os.write(fd,password+b'\\n'); sent=1\n"
+            "   elif sent>=1 and count>=2:\n"
+            "    stop()\n"
+            "    print('FAIL\\nIncorrect password'); raise SystemExit(0)\n"
+            "  else: time.sleep(0.02)\n"
+            " waited,raw=os.waitpid(pid,os.WNOHANG)\n"
+            " if waited==pid: status=raw\n"
+            "code=os.waitstatus_to_exitcode(status)\n"
+            "detail=transcript.replace(prompt,b'').decode('utf-8','replace').strip()\n"
+            "print(('OK' if code==0 else 'FAIL')+'\\n'+detail)\n"
+        )
+        env = os.environ.copy()
+        env.pop("SUDO_ASKPASS", None)
+        env.pop("NEXIS_SUDO_ASKPASS_SOCKET", None)
         try:
-            proc = subprocess.run(
-                ["sudo", "-v", "-S"],
-                input=password + "\n",
-                capture_output=True, text=True, timeout=15,
-            )
-            ok = proc.returncode == 0
+            result = subprocess.run(
+                [sys.executable, "-c", helper], input=password + "\n",
+                capture_output=True, text=True, timeout=timeout + 5, env=env)
         except subprocess.TimeoutExpired:
-            ok = False
-        # The password was supplied only on sudo's stdin.  Never pass or keep
-        # it in a callback, environment variable, or application attribute.
-        GLib.idle_add(self._apply_sudo_result, ok)
+            return False, "sudo authentication timed out"
+        except OSError as exc:
+            return False, str(exc)
+        lines = result.stdout.splitlines()
+        if result.returncode == 0 and lines and lines[0] == "OK":
+            return True, ""
+        detail = " ".join(("\n".join(lines[1:]) or result.stderr).split())
+        return False, detail or f"sudo authentication helper exited with status {result.returncode}"
 
-    def _apply_sudo_result(self, ok):
+    def _sudo_auth_thread(self, password):
+        ok, detail = self._verify_sudo_password(password)
+        # Verification itself never exposes the password (sudo's no-echo input only).
+        # On success it is handed back so later sudo steps need no popup; it is kept
+        # in memory only (see _store_sudo_secret) and never in an environment variable.
+        GLib.idle_add(self._apply_sudo_result, ok, detail, password if ok else None)
+
+    def _apply_sudo_result(self, ok, detail="", password=None):
         self._sudo_spinner.stop()
         self._sudo_spinner.set_visible(False)
         self._sudo_entry.set_text("")
+        self._sudo_entry.set_visibility(False)
         # Re-enable on failure; successful authentication locks both controls below.
         self._sudo_entry.set_sensitive(True)
         self._sudo_auth_btn.set_sensitive(True)
 
         if ok:
+            self._sudo_fail_count = 0
             self.sudo_ok = True
-            # Password used only once via stdin → sudo stores a secure session
-            # in /run/sudo/ts/ — no plain-text storage anywhere.
+            if password:
+                self._store_sudo_secret(password)
             # Clean up any old askpass file if it exists
             try:
                 if os.path.exists(self._askpass_path):
@@ -7367,8 +8433,8 @@ class NEXISWindow(Adw.ApplicationWindow):
             self._ever_authed = True
             self._show_sudo_warning(False)
             self._dismiss_sudo_overlay()
-            # Lock the main auth controls after success. If a later command
-            # needs fresh credentials, its askpass popup handles that prompt.
+            # Lock the main auth controls after success. Later sudo steps are answered
+            # with the session password; if sudo ever rejects it, the bar unlocks again.
             self._sudo_entry.set_sensitive(False)
             self._sudo_auth_btn.set_sensitive(False)
         else:
@@ -7376,12 +8442,47 @@ class NEXISWindow(Adw.ApplicationWindow):
             self._sudo_status.remove_css_class("sudo-label-ok")
             self._sudo_status.remove_css_class("sudo-label")
             self._sudo_status.add_css_class("sudo-label-err")
-            self._sudo_status.set_label("✖  Wrong password — try again")
+            short_detail = " ".join((detail or "").split())[:180]
+            self._sudo_status.set_label(
+                "✖  Authentication failed" +
+                (f": {short_detail}" if short_detail else " — try again"))
             self._sudo_entry.set_sensitive(True)
             self._sudo_entry.grab_focus()
-            self._term_write("Authentication failed.\n", "err")
+            self._term_write(
+                "Authentication failed" + (f": {short_detail}" if short_detail else ".") + "\n",
+                "err")
             self._term_write("$ ", "prompt")
+            self._sudo_fail_count = getattr(self, "_sudo_fail_count", 0) + 1
+            if self._sudo_fail_count >= 2:
+                user = os.environ.get("USER", "your-user")
+                self._term_write(
+                    "Tip: click the eye icon in the password box to check what you typed "
+                    "(keyboard layout / Caps Lock). Repeated wrong passwords can "
+                    f"temporarily lock the account; reset it with: su -c 'faillock --user {user} --reset'\n",
+                    "dim")
+                self._term_write("$ ", "prompt")
         self._refresh_package_action_sensitivity()
+
+    def _reset_sudo_bar(self, message="Authentication needed — enter your password again."):
+        """Unlock the main sudo bar so the user can authenticate again.
+
+        After a successful login the bar locks itself. If the app later
+        decides the session is no longer valid (sudo_ok -> False), the bar
+        must be reopened, otherwise there is no way to re-authenticate.
+        """
+        self.sudo_ok = False
+        self._wipe_sudo_secret()
+        self._sudo_bar_box.remove_css_class("sudo-bar-authed")
+        self._sudo_bar_box.add_css_class("sudo-bar")
+        self._sudo_entry.set_text("")
+        self._sudo_entry.set_sensitive(True)
+        self._sudo_auth_btn.set_sensitive(True)
+        self._sudo_status.remove_css_class("sudo-label-ok")
+        self._sudo_status.remove_css_class("sudo-label-err")
+        self._sudo_status.add_css_class("sudo-label")
+        self._sudo_status.set_label(message)
+        self._refresh_package_action_sensitivity()
+        GLib.idle_add(lambda: (self._sudo_entry.grab_focus(), False)[1])
 
     # ─── yay check ────────────────────────────────────────────────────────────
     def _auto_check(self):
@@ -7417,6 +8518,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         self.yay_badge.remove_css_class("badge-checking")
         if found:
             # ── yay found: unlock entire UI ──────────────────────────────────
+            self._limited_mode = False
             self._unlock_ui()
             self.yay_badge.set_label("  yay: ready")
             self.yay_badge.add_css_class("badge-ok")
@@ -7438,12 +8540,16 @@ class NEXISWindow(Adw.ApplicationWindow):
             if hasattr(self, "_tools_batch_btn"):
                 self._tools_batch_btn.set_sensitive(True)
         else:
-            # ── yay missing: lock entire UI and show overlay ──────────────────
-            self._lock_ui()
-            self.yay_badge.set_label("  yay: missing")
+            # ── yay missing: lock the UI behind the explanation screen, unless the
+            #    user already chose to continue in limited mode ───────────────────
+            if not self._limited_mode:
+                self._lock_ui()
+            self.yay_badge.set_label("  yay: missing" if self._pacman_available else "  no pacman")
             self.yay_badge.add_css_class("badge-fail")
-            self._yay_banner.set_visible(True)
-            self._term_write("yay not found — install it from the top-right banner.\n", "err")
+            self._yay_banner.set_visible(self._pacman_available)
+            self._term_write(
+                "yay not found — install it from the top-right banner.\n" if self._pacman_available
+                else "pacman not found — package features are unavailable on this system.\n", "err")
             for btn in self._app_btns.values():
                 btn.set_sensitive(False)
         self._refresh_package_action_sensitivity()
@@ -8116,88 +9222,6 @@ class NEXISWindow(Adw.ApplicationWindow):
         sec.append(grid)
         return sec
 
-        sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-
-        # Header row
-        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        hdr_row.set_hexpand(True)
-        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        titles.set_hexpand(True)
-        ey = Gtk.Label(label="MAINTENANCE"); ey.add_css_class("section-eyebrow"); ey.set_halign(Gtk.Align.START)
-        ti = Gtk.Label(label="Update Apps"); ti.add_css_class("section-title"); ti.set_halign(Gtk.Align.START)
-        titles.append(ey); titles.append(ti)
-        hdr_row.append(titles)
-        self._update_all_btn = Gtk.Button(label="🔄  Update All")
-        self._update_all_btn.add_css_class("btn-update-all")
-        self._update_all_btn.set_sensitive(False)
-        self._update_all_btn.set_valign(Gtk.Align.CENTER)
-        self._update_all_btn.connect("clicked", self._on_update_all)
-        hdr_row.append(self._update_all_btn)
-        sec.append(hdr_row)
-
-        # Status bar
-        self._update_status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self._update_status_bar.add_css_class("update-status-bar")
-        self._update_status_lbl = Gtk.Label(label="Click 'Check for Updates' to scan installed apps.")
-        self._update_status_lbl.add_css_class("update-status-lbl")
-        self._update_status_lbl.set_hexpand(True); self._update_status_lbl.set_halign(Gtk.Align.START)
-        check_btn = Gtk.Button(label="Check for Updates")
-        check_btn.add_css_class("check-btn")
-        check_btn.connect("clicked", self._on_check_updates)
-        self._update_status_bar.append(self._update_status_lbl)
-        self._update_status_bar.append(check_btn)
-        sec.append(self._update_status_bar)
-
-        # Progress bar
-        self._update_progress = Gtk.ProgressBar()
-        self._update_progress.add_css_class("install-progress")
-        self._update_progress.set_show_text(True)
-        self._update_progress.set_visible(False)
-        sec.append(self._update_progress)
-
-        # App cards grid
-        self._update_btns: dict[str, Gtk.Button] = {}
-        self._update_version_lbls: dict[str, Gtk.Label] = {}
-        grid = Gtk.FlowBox()
-        grid.set_max_children_per_line(2); grid.set_min_children_per_line(1)
-        grid.set_selection_mode(Gtk.SelectionMode.NONE)
-        grid.set_row_spacing(8); grid.set_column_spacing(8)
-        grid.set_homogeneous(True)
-
-        for app in APPS + GAMING_APPS:
-            outer = Gtk.Box(); outer.set_hexpand(True)
-            outer.set_margin_top(1); outer.set_margin_bottom(1)
-            outer.set_margin_start(1); outer.set_margin_end(1)
-            card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            card.add_css_class("update-card"); card.set_hexpand(True)
-
-            icon_lbl = Gtk.Label(label=app["icon"])
-            icon_lbl.add_css_class("app-icon-label")
-            icon_lbl.set_margin_start(10); icon_lbl.set_margin_top(8); icon_lbl.set_margin_bottom(8)
-
-            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            info.set_hexpand(True)
-            name_lbl = Gtk.Label(label=app["name"]); name_lbl.add_css_class("app-name"); name_lbl.set_halign(Gtk.Align.START)
-            pkg_lbl  = Gtk.Label(label=app["pkg"]);  pkg_lbl.add_css_class("app-pkg");   pkg_lbl.set_halign(Gtk.Align.START)
-            ver_lbl  = Gtk.Label(label="—  not checked"); ver_lbl.add_css_class("update-version-na"); ver_lbl.set_halign(Gtk.Align.START)
-            cmd_lbl  = Gtk.Label(label=app.get("update_cmd", f"yay -S {app['pkg']} --noconfirm"))
-            cmd_lbl.add_css_class("app-pkg"); cmd_lbl.set_halign(Gtk.Align.START)
-            info.append(name_lbl); info.append(pkg_lbl); info.append(ver_lbl); info.append(cmd_lbl)
-            self._update_version_lbls[app["pkg"]] = ver_lbl
-
-            btn = Gtk.Button(label="Update")
-            btn.add_css_class("btn-update"); btn.set_sensitive(False)
-            btn.set_valign(Gtk.Align.CENTER); btn.set_margin_end(10)
-            btn.connect("clicked", lambda _, a=app, b=btn: self._on_update_app(a, b))
-            self._update_btns[app["pkg"]] = btn
-
-            card.append(icon_lbl); card.append(info); card.append(btn)
-            outer.append(card)
-            grid.append(outer)
-
-        sec.append(grid)
-        return sec
-
     def _on_check_updates(self, _):
         self._update_status_lbl.set_label("Checking installed versions…")
         self._update_status_lbl.remove_css_class("update-status-ok")
@@ -8447,8 +9471,8 @@ class NEXISWindow(Adw.ApplicationWindow):
             return content if ok else ""
 
         listed, output, error = command([
-            "sudo", "-A", "find", "/boot", "-maxdepth", "1", "-type", "f",
-            "-name", "vmlinuz-*", "-printf", "%p\\n"], timeout=20)
+            "sudo", "-A", "find", "/boot", "-type", "f",
+            "-name", "vmlinuz*", "-printf", "%p\\n"], timeout=20)
         inventory = []
         if not listed:
             return {"candidates": inventory, "selected": None,
@@ -8461,25 +9485,44 @@ class NEXISWindow(Adw.ApplicationWindow):
                 ["pacman", "-Qo", f"/usr/lib/modules/{running}"], timeout=10)
             owner_match = re.search(r"is owned by\s+([^\s]+)", owner_text) if owner_ok else None
             running_package = owner_match.group(1) if owner_match else ""
+        module_packages = {}
+        try:
+            for module_dir in Path("/usr/lib/modules").iterdir():
+                pkgbase_file = module_dir / "pkgbase"
+                if module_dir.is_dir() and pkgbase_file.is_file():
+                    package_name = pkgbase_file.read_text(
+                        encoding="utf-8", errors="replace").strip()
+                    if package_name:
+                        module_packages[package_name] = module_dir.name
+        except OSError:
+            pass
+        initrd_listed, initrd_output, _ = command([
+            "sudo", "-A", "find", "/boot", "-type", "f",
+            "(", "-name", "initramfs", "-o", "-name", "initramfs-*", ")",
+            "-printf", "%p\\n"], timeout=20)
+        initramfs_candidates = ([Path(value.strip()) for value in initrd_output.splitlines()
+                                 if value.strip()] if initrd_listed else [])
         for raw_path in output.splitlines():
             path = Path(raw_path.strip())
-            if not path.name.startswith("vmlinuz-"):
+            if not (path.name == "vmlinuz" or path.name.startswith("vmlinuz-")):
                 continue
             kernel_valid = command(["sudo", "-A", "test", "-s", str(path)])[0]
-            flavor = path.name.removeprefix("vmlinuz-")
-            initramfs_candidates = [Path("/boot") / name for name in
-                                    (f"initramfs-{flavor}.img",
-                                     f"initramfs-{flavor}-fallback.img")
-                                    if command(["sudo", "-A", "test", "-s",
-                                                "/boot/" + name])[0]]
-            initramfs = initramfs_candidates[0] if initramfs_candidates else None
+            flavor = (path.name.removeprefix("vmlinuz-") if path.name != "vmlinuz"
+                      else path.parent.name)
+            adjacent_initrds = [candidate for candidate in initramfs_candidates
+                                if candidate.parent == path.parent]
+            initramfs = adjacent_initrds[0] if len(adjacent_initrds) == 1 else None
             owner_ok, owner_text, _ = command(["pacman", "-Qo", str(path)], timeout=10)
             owner_match = re.search(r"is owned by\s+([^\s]+)", owner_text) if owner_ok else None
             package = owner_match.group(1) if owner_match else ""
+            if not package:
+                package = next((name for name in module_packages if name in path.parts), "")
+            if not package and running_package and running_package in path.parts:
+                package = running_package
             is_eac = "eac" in (package + " " + flavor).lower()
             inventory.append({
                 "kernel": path, "package": package, "kernel_flavor": flavor,
-                "kernel_release": running if package and running_package == package else "",
+                "kernel_release": module_packages.get(package, ""),
                 "initramfs": initramfs,
                 "initramfs_candidates": initramfs_candidates,
                 "boot_entry": "", "default_hits": 0,
@@ -8487,15 +9530,22 @@ class NEXISWindow(Adw.ApplicationWindow):
                 "default": False, "kernel_valid": kernel_valid,
             })
 
-        def mark_default(entry_path, kernel_name, initrd_names):
+        def mark_default(entry_path, kernel_name, initrd_names,
+                         kernel_relative=None, initrd_relatives=None):
             kernel_matches = [candidate for candidate in inventory
-                              if candidate["kernel"].name == kernel_name]
+                              if ((kernel_relative and
+                                   str(candidate["kernel"]).endswith(kernel_relative))
+                                  or (not kernel_relative and
+                                      candidate["kernel"].name == kernel_name))]
             if len(kernel_matches) != 1:
                 return
             candidate = kernel_matches[0]
             initrd_names = {Path(name).name for name in initrd_names}
             image_matches = [path for path in candidate["initramfs_candidates"]
-                             if path.name in initrd_names]
+                             if ((initrd_relatives and any(
+                                 str(path).endswith(relative)
+                                 for relative in initrd_relatives))
+                                 or (not initrd_relatives and path.name in initrd_names))]
             if len(image_matches) != 1:
                 return
             candidate["default_hits"] += 1
@@ -8595,10 +9645,14 @@ class NEXISWindow(Adw.ApplicationWindow):
                     if option:
                         key, value = option.groups()
                         basename = Path(value.split("}")[-1]).name
+                        reference_match = re.search(r":\s*(/[^\s]+)\s*$", value)
+                        reference_path = reference_match.group(1).lstrip("/") if reference_match else ""
                         if key.lower() == "path":
                             current["kernel"] = basename
+                            current["kernel_relative"] = reference_path
                         else:
                             current["initrd"] = basename
+                            current["initrd_relatives"] = [reference_path]
                 finish_limine_entry()
 
                 global_text = "\n".join(global_options)
@@ -8622,7 +9676,9 @@ class NEXISWindow(Adw.ApplicationWindow):
                 for entry in selected_entries:
                     if entry["kernel"] and entry["initrd"]:
                         mark_default(f"{config_path}#{entry['path']}",
-                                     entry["kernel"], [entry["initrd"]])
+                                     entry["kernel"], [entry["initrd"]],
+                                     entry.get("kernel_relative"),
+                                     entry.get("initrd_relatives"))
 
         elif loader == "grub":
             defaults_text = read_privileged("/etc/default/grub")
@@ -8676,6 +9732,16 @@ class NEXISWindow(Adw.ApplicationWindow):
         selected = defaults[0] if len(defaults) == 1 and defaults[0] in usable else None
         if selected:
             state, reason = "SELECTED", "selected by the configured default boot entry"
+        elif len([candidate for candidate in usable if candidate["running"]]) == 1:
+            # The running kernel is direct evidence that this exact installed
+            # package and its adjacent boot assets can boot. This is useful on
+            # CachyOS/Limine systems where several kernels are installed but
+            # their config uses UUID-relative paths that cannot be resolved
+            # against the mounted /boot namespace.
+            selected = next(candidate for candidate in usable if candidate["running"])
+            state, reason = "SELECTED", (
+                f"selected the uniquely identified currently running package "
+                f"{selected['package']} and its adjacent initramfs")
         elif len(defaults) == 1 and defaults[0]["eac"]:
             state, reason = "EAC_DEFAULT", (
                 f"the configured default boot entry selects EAC kernel {defaults[0]['kernel']}; "
@@ -8995,12 +10061,17 @@ class NEXISWindow(Adw.ApplicationWindow):
         kernel_uuid = init_uuid = ""
         if kernel:
             try:
+                env = os.environ.copy()
+                env["SUDO_ASKPASS"] = self._sudo_askpass_path
+                env["NEXIS_SUDO_ASKPASS_SOCKET"] = self._sudo_askpass_socket
                 kernel_uuid_result = subprocess.run(
-                    ["findmnt", "-n", "-o", "UUID", "--target", str(kernel)],
-                    capture_output=True, text=True, timeout=5)
+                    ["sudo", "-A", "findmnt", "-n", "-o", "UUID",
+                     "--target", str(kernel)],
+                    capture_output=True, text=True, timeout=10, env=env)
                 init_uuid_result = subprocess.run(
-                    ["findmnt", "-n", "-o", "UUID", "--target", str(initramfs)],
-                    capture_output=True, text=True, timeout=5)
+                    ["sudo", "-A", "findmnt", "-n", "-o", "UUID",
+                     "--target", str(initramfs)],
+                    capture_output=True, text=True, timeout=10, env=env)
                 if kernel_uuid_result.returncode == 0:
                     kernel_uuid = kernel_uuid_result.stdout.strip()
                 if init_uuid_result.returncode == 0:
@@ -9008,15 +10079,19 @@ class NEXISWindow(Adw.ApplicationWindow):
             except (OSError, subprocess.TimeoutExpired):
                 pass
         kernel_assets_ready = bool(kernel and initramfs and kernel_uuid and init_uuid)
-        kernel_candidates_text = ", ".join(
-            f"{item['kernel']} ({'EAC' if item['eac'] else 'supported'}, "
-            f"package={item['package'] or 'unknown'})"
+        kernel_candidates_text = "; ".join(
+            f"kernel={item['kernel']} ({'EAC' if item['eac'] else 'supported'}, "
+            f"package={item['package'] or 'unknown'}, "
+            f"valid={'yes' if item['kernel_valid'] else 'no'}, "
+            f"default_hits={item['default_hits']}, "
+            f"initramfs={item['initramfs'] or 'unmatched'})"
             for item in kernel_report.get("candidates", [])) or "none"
         add("Installed kernel and initramfs", kernel_assets_ready,
             (f"Recovery selected {kernel.name} ({selected_kernel['package']}) and "
              f"{initramfs.name} because {kernel_report['reason']}."
              if kernel_assets_ready else
-             f"{kernel_report['reason']}. Candidates: {kernel_candidates_text}. "
+             f"{kernel_report['reason']} (loader={loader or 'unknown'}). "
+             f"Candidates: {kernel_candidates_text}. "
              "Nexis will not choose by filename preference or modification time; "
              "select/configure one default boot entry and retry."),
             blocking=not kernel_assets_ready)
@@ -9104,7 +10179,14 @@ class NEXISWindow(Adw.ApplicationWindow):
 
     def _build_recovery_page(self):
         self._recovery_installed = self._check_nexis_core_installed()
-        self._recovery_detected_loader = self._detect_recovery_bootloader()
+        # bootctl / efibootmgr / systemctl can take seconds. They are probed in
+        # a background thread right after startup (see _refresh_recovery_status)
+        # so building this page never freezes the window.
+        self._recovery_detected_loader = None
+        self._recovery_monitor_active = None
+        self._recovery_probe_pending = True
+        self._recovery_probe_gen = 0
+        self._defer_until_ready(self._startup_recovery_probe)
 
         outer = Gtk.ScrolledWindow()
         outer.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -9176,9 +10258,9 @@ class NEXISWindow(Adw.ApplicationWindow):
 
         uninstall_btn = Gtk.Button(label="🗑  Uninstall")
         uninstall_btn.add_css_class("btn-recovery-action")
-        uninstall_btn.set_sensitive(self._recovery_installed)
+        uninstall_btn.set_sensitive(
+            self._recovery_installed or bool(self._recovery_leftover_paths()))
         uninstall_btn.connect("clicked", lambda _: self._recovery_uninstall())
-        self._gate_sudo_button(uninstall_btn, lambda: self._recovery_installed)
         self._recovery_snapshot_btn = snap_btn
         self._recovery_check_btn = check_btn
         self._recovery_uninstall_btn = uninstall_btn
@@ -9224,7 +10306,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         steps_info = [
             ("1", "Recovery engine",
              "Nexis stages the recovery code, then installs a root-owned copy for its system "
-             "checks and repair screen. The EFI copy is stored under EFI/nexis-core/ on your "
+             "checks and repair screen. The EFI copy is stored under EFI/nexis/nexis-core/ on your "
              "existing EFI filesystem."),
             ("2", "Python library",
              "The engine requires Python 3.11 or newer and Pydantic 2 or newer. The installer "
@@ -9341,16 +10423,15 @@ class NEXISWindow(Adw.ApplicationWindow):
         if self._recovery_installed:
             status = Gtk.Label(label="✓  Recovery System is installed")
             status.add_css_class("recovery-ok"); status.set_halign(Gtk.Align.START)
-            try:
-                monitor_active = subprocess.run(
-                    ["systemctl", "is-active", "--quiet", "nexis-plasma-watch.service"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
-            except (OSError, subprocess.TimeoutExpired):
-                monitor_active = False
-            monitor = Gtk.Label(label=("✓  KDE Plasma crash monitor is running"
-                                      if monitor_active else
-                                      "⚠  KDE Plasma crash monitor is stopped"))
-            monitor.add_css_class("recovery-ok" if monitor_active else "recovery-warn")
+            monitor_active = getattr(self, "_recovery_monitor_active", None)
+            if monitor_active is None:
+                monitor = Gtk.Label(label="…  Checking KDE Plasma crash monitor")
+                monitor.add_css_class("recovery-sub")
+            else:
+                monitor = Gtk.Label(label=("✓  KDE Plasma crash monitor is running"
+                                          if monitor_active else
+                                          "⚠  KDE Plasma crash monitor is stopped"))
+                monitor.add_css_class("recovery-ok" if monitor_active else "recovery-warn")
             monitor.set_halign(Gtk.Align.START)
             loader_name = {"limine": "Limine", "grub": "GRUB",
                            "systemd-boot": "systemd-boot"}.get(
@@ -9380,15 +10461,187 @@ class NEXISWindow(Adw.ApplicationWindow):
             loader = {"limine": "Limine", "grub": "GRUB",
                       "systemd-boot": "systemd-boot"}.get(
                           self._recovery_detected_loader)
-            detail = Gtk.Label(label=(
-                f"Detected bootloader: {loader}. Nexis will add one Recovery entry there only."
-                if loader else
-                "No supported bootloader detected. Installation needs Limine, GRUB, or systemd-boot."))
+            if getattr(self, "_recovery_probe_pending", False) and not loader:
+                detail_text = "Detecting bootloader…"
+            elif loader:
+                detail_text = f"Detected bootloader: {loader}. Nexis will add one Recovery entry there only."
+            else:
+                detail_text = "No supported bootloader detected. Installation needs Limine, GRUB, or systemd-boot."
+            detail = Gtk.Label(label=detail_text)
             detail.add_css_class("recovery-sub"); detail.set_halign(Gtk.Align.START)
             detail.set_wrap(True); detail.set_xalign(0)
             card.append(status); card.append(detail)
 
         return card
+
+    # Recovery-owned locations. /usr/lib/nexis/nexis-core is deliberately NOT here:
+    # it is shared with the main app and is never removed by Recovery uninstall.
+    _RECOVERY_UNITS = (
+        "nexis-recovery.service", "nexis-recovery-tty.service",
+        "nexis-recovery-boot-failure.service", "nexis-plasma-watch.service",
+        "nexis-plasma-recovery.service")
+    _RECOVERY_DIRS = (
+        "/var/log/nexis-recovery", "/var/lib/nexis-recovery", "/usr/lib/nexis/venv")
+    _RECOVERY_MARKER = "# NEXIS-RECOVERY-BEGIN"
+    _RECOVERY_REMOVE_BLOCK_PY = (
+        "import re,sys; p=sys.argv[1]; "
+        "s=open(p,encoding='utf-8').read(); "
+        "t,n=re.subn(r'(?ms)^# NEXIS-RECOVERY-BEGIN\\n.*?^# NEXIS-RECOVERY-END\\n?', '', s); "
+        "n and open(p,'w',encoding='utf-8').write(t.rstrip()+'\\n')")
+
+    def _recovery_discover_leftovers(self) -> dict:
+        """Find Recovery-owned files that still exist (no root needed).
+
+        Works without the manifest, so a half-removed install can still be
+        cleaned up. Only exact, Recovery-named locations are ever reported.
+        """
+        found = {"manifest": [], "units": [], "dirs": [], "esp_cores": [],
+                 "sdboot_entries": [], "marker_files": []}
+        manifest = "/usr/lib/nexis/recovery-install.json"
+        if os.path.lexists(manifest):
+            found["manifest"].append(manifest)
+        for unit in self._RECOVERY_UNITS:
+            path = "/usr/lib/systemd/system/" + unit
+            if os.path.lexists(path):
+                found["units"].append(path)
+        for path in self._RECOVERY_DIRS:
+            if os.path.lexists(path):
+                found["dirs"].append(path)
+        limine_names = (("EFI", "LIMINE", "limine.conf"), ("EFI", "limine", "limine.conf"),
+                        ("EFI", "BOOT", "limine.conf"))
+        marker_candidates = ["/boot/limine.conf", "/boot/limine/limine.conf",
+                             "/limine/limine.conf", "/limine.conf", "/etc/grub.d/40_custom"]
+        for base in ("/efi", "/boot/efi", "/boot"):
+            if not os.path.ismount(base):
+                continue
+            core = os.path.join(base, "EFI", "nexis", "nexis-core")
+            if os.path.lexists(core) and not os.path.islink(core):
+                found["esp_cores"].append(core)
+            entry = os.path.join(base, "loader", "entries", "nexis-recovery.conf")
+            if os.path.lexists(entry) and not os.path.islink(entry):
+                found["sdboot_entries"].append(entry)
+            marker_candidates.extend(os.path.join(base, *parts) for parts in limine_names)
+        for path in dict.fromkeys(marker_candidates):
+            try:
+                if os.path.isfile(path) and not os.path.islink(path):
+                    with open(path, encoding="utf-8", errors="replace") as handle:
+                        if self._RECOVERY_MARKER in handle.read():
+                            found["marker_files"].append(path)
+            except OSError:
+                pass
+        return found
+
+    def _recovery_leftover_paths(self) -> list:
+        found = self._recovery_discover_leftovers()
+        return [path for group in found.values() for path in group]
+
+    def _recovery_leftover_script(self, found: dict) -> str:
+        """One shell script that removes exactly the discovered Recovery files."""
+        import shlex
+        q = shlex.quote
+        units = list(self._RECOVERY_UNITS)
+        steps = ["systemctl stop " + " ".join(units) + " 2>/dev/null; true",
+                 "systemctl disable " + " ".join(units) + " 2>/dev/null; true"]
+        chain = []
+        if found["units"]:
+            chain.append("rm -f -- " + " ".join(q(x) for x in found["units"]))
+        for path in found["marker_files"]:
+            chain.append("python3 -c " + q(self._RECOVERY_REMOVE_BLOCK_PY) + " " + q(path))
+        if any(p == "/etc/grub.d/40_custom" for p in found["marker_files"]):
+            for cfg in ("/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"):
+                if os.path.isfile(cfg):
+                    chain.append("grub-mkconfig -o " + q(cfg))
+                    break
+        for path in found["sdboot_entries"]:
+            chain.append("{ test -L %s || rm -f -- %s; }" % (q(path), q(path)))
+        for path in found["esp_cores"]:
+            chain.append("{ test -L %s || rm -rf --one-file-system -- %s; }" % (q(path), q(path)))
+        existing_dirs = [d for d in found["dirs"]]
+        if existing_dirs:
+            chain.append("rm -rf --one-file-system -- " + " ".join(q(x) for x in existing_dirs))
+        if found["manifest"]:
+            chain.append("rm -f -- " + q(found["manifest"][0]))
+        chain.append("rmdir --ignore-fail-on-non-empty /usr/lib/nexis 2>/dev/null; true")
+        chain.append("systemctl daemon-reload")
+        return "; ".join(steps) + "; " + " && ".join(chain)
+
+    def _recovery_run_privileged_script(self, script: str, password: str):
+        """Run one privileged script using only the password from the Recovery
+        dialog (sudo -S on stdin). Independent of the sudo bar and askpass."""
+        import shlex
+        env = os.environ.copy()
+        env.pop("SUDO_ASKPASS", None)
+        env.pop("NEXIS_SUDO_ASKPASS_SOCKET", None)
+        holder = [password]
+        if self._running:
+            self._term_write("[busy — wait for current task]\n", "err")
+            return
+        operation_id = self._operation_manager.start("command")
+        if operation_id is None:
+            self._term_write("[busy — another conflicting operation is active]\n", "err")
+            return
+        self._running = True
+        self._term_write("$ " + shlex.join(["sudo", "sh", "-c", script]) + "\n", "cmd_echo")
+
+        def finish(success):
+            self._operation_manager.finish(operation_id, success)
+            self._running = False
+            self._term_write("[done]\n" if success else "[failed]\n",
+                             "ok" if success else "err")
+            if success:
+                self._term_write("Nexis Recovery files removed.\n", "ok")
+            else:
+                self._term_write(
+                    "Recovery uninstall stopped after a command failed; inspect the output before retrying.\n",
+                    "err")
+            self._term_write("$ ", "prompt")
+            self._log_history("system", "Nexis Recovery uninstall", "recovery uninstall",
+                              status="Succeeded" if success else "Failed")
+            self._refresh_recovery_status()
+            return GLib.SOURCE_REMOVE
+
+        def worker():
+            success = False
+            try:
+                result = subprocess.run(
+                    ["sudo", "-S", "-k", "-p", "", "sh", "-c", script],
+                    input=(holder[0] or "") + "\n", capture_output=True, text=True,
+                    timeout=180, env=env)
+                out = (result.stdout or "") + (result.stderr or "")
+                if out.strip():
+                    GLib.idle_add(self._term_write,
+                                  out if out.endswith("\n") else out + "\n", "stdout")
+                success = result.returncode == 0
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                GLib.idle_add(self._term_write, f"[uninstall error: {exc}]\n", "err")
+            finally:
+                holder[0] = None
+                GLib.idle_add(finish, success)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _recovery_cleanup_leftovers(self, confirmed=False, sudo_validated=False,
+                                    sudo_password=None):
+        """Remove leftover Recovery files when there is no usable manifest."""
+        found = self._recovery_discover_leftovers()
+        paths = [path for group in found.values() for path in group]
+        if not paths:
+            self._term_write("No Nexis Recovery files were found.\n", "ok")
+            self._refresh_recovery_status()
+            return
+        if not confirmed:
+            self._confirm_managed_action(
+                "recovery_uninstall", paths,
+                lambda: self._recovery_cleanup_leftovers(confirmed=True))
+            return
+        if not sudo_validated:
+            self._show_recovery_uninstall_password_dialog(
+                lambda pw: self._recovery_cleanup_leftovers(
+                    confirmed=True, sudo_validated=True, sudo_password=pw))
+            return
+        self._term_write("\n--- Removing leftover Nexis Recovery files ---\n", "info")
+        self._recovery_run_privileged_script(
+            self._recovery_leftover_script(found), sudo_password)
 
     def _check_nexis_core_installed(self) -> bool:
         """Recognize manifest-backed installs even if a service is damaged.
@@ -9440,9 +10693,12 @@ class NEXISWindow(Adw.ApplicationWindow):
             if grub_cfg not in {"/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"}:
                 return None
         elif loader == "systemd-boot":
-            allowed_entry = os.path.join(efi_mount, "loader", "entries",
-                                         "nexis-recovery.conf")
-            if entry != allowed_entry:
+            # The installer places the entry under bootctl's XBOOTLDR (/boot)
+            # or ESP path, which may differ from efi_mount (e.g. /efi).
+            allowed_entries = {
+                os.path.join(base, "loader", "entries", "nexis-recovery.conf")
+                for base in (efi_mount, "/boot", "/efi", "/boot/efi")}
+            if entry not in allowed_entries:
                 return None
         else:
             allowed_entries = {
@@ -9460,12 +10716,47 @@ class NEXISWindow(Adw.ApplicationWindow):
         return sanitized
 
     def _refresh_recovery_status(self):
-        """Refresh the Recovery page after install or uninstall completes."""
+        """Refresh the Recovery page after install/uninstall (or at startup).
+
+        Whether Recovery is installed is a cheap file check, so it is updated
+        immediately (callers rely on that). The slow probes (bootloader,
+        service state) run in a background thread and update the page when done.
+        """
         self._recovery_installed = self._check_nexis_core_installed()
-        self._recovery_detected_loader = self._detect_recovery_bootloader()
-        loader_name = {"limine": "Limine", "grub": "GRUB",
-                       "systemd-boot": "systemd-boot"}.get(
-                           self._recovery_detected_loader, "Bootloader")
+        self._apply_recovery_status_ui()
+        self._recovery_probe_gen = getattr(self, "_recovery_probe_gen", 0) + 1
+        gen = self._recovery_probe_gen
+
+        def probe():
+            loader = self._detect_recovery_bootloader()
+            monitor_active = None
+            if self._check_nexis_core_installed():
+                try:
+                    monitor_active = subprocess.run(
+                        ["systemctl", "is-active", "--quiet", "nexis-plasma-watch.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=5).returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    monitor_active = False
+            GLib.idle_add(self._finish_recovery_probe, gen, loader, monitor_active)
+
+        threading.Thread(target=probe, daemon=True, name="nexis-recovery-probe").start()
+
+    def _startup_recovery_probe(self):
+        self._refresh_recovery_status()
+        return False
+
+    def _finish_recovery_probe(self, gen, loader, monitor_active):
+        if gen != self._recovery_probe_gen or getattr(self, "_shutting_down", False):
+            return False                      # a newer probe superseded this one
+        self._recovery_detected_loader = loader
+        self._recovery_monitor_active = monitor_active
+        self._recovery_probe_pending = False
+        self._apply_recovery_status_ui()
+        return False
+
+    def _apply_recovery_status_ui(self):
+        """Redraw the Recovery status card and button states from current state."""
         card = self._recovery_status_card
         child = card.get_first_child()
         while child:
@@ -9474,39 +10765,16 @@ class NEXISWindow(Adw.ApplicationWindow):
             child = next_child
         card.remove_css_class("recovery-status-card")
         card.remove_css_class("recovery-status-installed")
-        card.add_css_class(
-            "recovery-status-installed" if self._recovery_installed
-            else "recovery-status-card")
-        if self._recovery_installed:
-            status = Gtk.Label(label="✓  Recovery System is installed")
-            status.add_css_class("recovery-ok"); status.set_halign(Gtk.Align.START)
-            try:
-                monitor_active = subprocess.run(
-                    ["systemctl", "is-active", "--quiet", "nexis-plasma-watch.service"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
-            except (OSError, subprocess.TimeoutExpired):
-                monitor_active = False
-            monitor = Gtk.Label(label=("✓  KDE Plasma crash monitor is running"
-                                      if monitor_active else
-                                      "⚠  KDE Plasma crash monitor is stopped"))
-            monitor.add_css_class("recovery-ok" if monitor_active else "recovery-warn")
-            monitor.set_halign(Gtk.Align.START)
-            dirs = ["/var/lib/nexis-recovery/snapshots", "/nexis/snapshots",
-                    "/root/.local/share/nexis/snapshots",
-                    os.path.expanduser("~/.local/share/nexis/snapshots")]
-            snapshots = {str(path) for directory in dirs if os.path.isdir(directory)
-                         for path in __import__("pathlib").Path(directory).glob("*.json")}
-            detail = Gtk.Label(
-                label=f"{loader_name} entry ready  •  {len(snapshots)} snapshot(s)")
-            detail.add_css_class("recovery-sub"); detail.set_halign(Gtk.Align.START)
-            card.append(status); card.append(monitor); card.append(detail)
-        else:
-            status = Gtk.Label(label="⚠  Recovery System is not installed")
-            status.add_css_class("recovery-warn"); status.set_halign(Gtk.Align.START)
-            detail = Gtk.Label(label="Install the EFI recovery files and boot-menu entry.")
-            detail.add_css_class("recovery-sub"); detail.set_halign(Gtk.Align.START)
-            detail.set_wrap(True); detail.set_xalign(0)
-            card.append(status); card.append(detail)
+        fresh = self._build_recovery_status_card()
+        for css in ("recovery-status-installed", "recovery-status-card"):
+            if fresh.has_css_class(css):
+                card.add_css_class(css)
+        child = fresh.get_first_child()
+        while child:
+            next_child = child.get_next_sibling()
+            fresh.remove(child)
+            card.append(child)
+            child = next_child
 
         # A completed install is shown by the status card and cannot be run a
         # second time accidentally.  Uninstalling re-enables this button.
@@ -9522,9 +10790,61 @@ class NEXISWindow(Adw.ApplicationWindow):
             if self._recovery_installed else None)
         self._recovery_snapshot_btn.set_sensitive(self._recovery_installed and self.sudo_ok)
         self._recovery_check_btn.set_sensitive(self._recovery_installed)
-        self._recovery_uninstall_btn.set_sensitive(self._recovery_installed and self.sudo_ok)
+        self._recovery_uninstall_btn.set_sensitive(
+            self._recovery_installed or bool(self._recovery_leftover_paths()))
 
     # ── Recovery install overlay ──────────────────────────────────────────────
+
+    @staticmethod
+    def _build_recovery_cmdline(args, root_uuid, loader=None):
+        """Build the kernel command line for the Recovery boot entry.
+
+        Starts from the running system's command line, minus things that must
+        not be copied into a *new* entry:
+          * BOOT_IMAGE= / initrd= are injected by the bootloader for the
+            current boot and would point the recovery kernel at the wrong files;
+          * quiet/splash/rhgb hide the repair console, and the Plymouth splash
+            is never quit when the default unit is the recovery terminal, so
+            Plymouth is disabled for this entry.
+        """
+        import shlex
+        drop_prefixes = ("systemd.unit=", "nexis_recovery", "BOOT_IMAGE=", "initrd=")
+        drop_exact = {"quiet", "splash", "rhgb", "plymouth.enable=0"}
+        kept = [a for a in args
+                if a and not a.startswith(drop_prefixes) and a not in drop_exact]
+        if not any(a.startswith("root=") for a in kept):
+            kept.append(f"root=UUID={root_uuid}")
+        kept.extend(("plymouth.enable=0", "nexis_recovery=1",
+                     "systemd.unit=nexis-recovery-tty.service"))
+        if loader == "grub":
+            # GRUB parses the line as shell-like script.
+            return " ".join(shlex.quote(a) for a in kept)
+
+        def kernel_quote(arg):
+            # Limine and systemd-boot pass the text to the kernel unchanged,
+            # and the kernel only understands double quotes, not shell quoting.
+            if not any(ch.isspace() for ch in arg):
+                return arg
+            key, sep, value = arg.partition("=")
+            return f'{key}{sep}"{value}"' if sep else f'"{arg}"'
+        return " ".join(kernel_quote(a) for a in kept)
+
+    @staticmethod
+    def _prepare_popup_window(popup, backdrop=None, card=None):
+        """Make a popup window one uniform dark surface.
+
+        These popups are real windows, so the dimming "backdrop" box that wraps
+        the card (meant for in-window overlays) only produced a larger black
+        rectangle around a smaller card. Drop it and let the card fill the
+        window, which is itself styled as the card (see .nexis-popup).
+        """
+        popup.add_css_class("nexis-popup")
+        if backdrop is not None:
+            backdrop.remove_css_class("driver-warn-backdrop")
+        if card is not None:
+            card.add_css_class("nexis-popup-card")
+            card.set_halign(Gtk.Align.FILL); card.set_valign(Gtk.Align.FILL)
+            card.set_hexpand(True); card.set_vexpand(True)
 
     def _close_recovery_popup(self, popup):
         """Close a Recovery dialog window (or legacy stack overlay)."""
@@ -9539,13 +10859,46 @@ class NEXISWindow(Adw.ApplicationWindow):
         # gate. Re-running the full probe synchronously here froze GTK and
         # made Continue look like it had done nothing.
         if preflight is None:
-            preflight = self._recovery_preflight()
+            # The preflight runs ~16 system commands (bootctl, efibootmgr, lsblk,
+            # findmnt ...). Doing that on the main thread froze the whole window
+            # when Install was clicked. Run it in the background, show progress on
+            # the button, and open the overlay when the result is ready.
+            if getattr(self, "_recovery_preflight_busy", False):
+                return
+            self._recovery_preflight_busy = True
+            self._recovery_install_btn.set_label("Checking system…")
+            self._recovery_install_btn.set_sensitive(False)
+
+            def preflight_done(result, error):
+                self._recovery_preflight_busy = False
+                self._apply_recovery_status_ui()     # restores label + button state
+                if getattr(self, "_shutting_down", False):
+                    return GLib.SOURCE_REMOVE
+                if result is None:
+                    self._term_write(
+                        f"Could not check your system for Recovery install: {error}\n", "err")
+                    self._term_write("$ ", "prompt")
+                else:
+                    self._show_recovery_install_overlay(result)
+                return GLib.SOURCE_REMOVE
+
+            def preflight_worker():
+                result, error = None, ""
+                try:
+                    result = self._recovery_preflight()
+                except Exception as exc:          # never leave the button stuck
+                    error = str(exc) or exc.__class__.__name__
+                GLib.idle_add(preflight_done, result, error)
+
+            threading.Thread(target=preflight_worker, daemon=True,
+                             name="nexis-recovery-preflight").start()
+            return
         self._recovery_last_preflight = preflight
         detected_loader = preflight["loader"]
         efi_mount = preflight.get("efi_mount")
         popup = Adw.Window(transient_for=self, modal=True,
                            title="Install Nexis Recovery")
-        popup.set_default_size(760, 780)
+        popup.set_default_size(600, -1)
         popup.set_resizable(True)
         popup.set_decorated(False)
 
@@ -9625,7 +10978,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         WHAT = [
             ("1", "nexis-core engine",           "~/.local/share/nexis/"),
             ("2", "pydantic library",             "Python dependency"),
-            ("3", "nexis-core on EFI partition",  "EFI/nexis-core/ under the mounted EFI path"),
+            ("3", "nexis-core on EFI partition",  "EFI/nexis/nexis-core/ under the mounted EFI path"),
             ("4", "Detected bootloader",            loader_label),
             ("5", "Boot menu entry",                f"Add Nexis Recovery to {loader_label} only"),
             ("6", "KDE Plasma crash monitor",       "Watch active Plasma sessions and open text recovery on a detected crash"),
@@ -9750,6 +11103,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         body_scroll.set_min_content_height(220)
         body_scroll.set_max_content_height(580)
+        body_scroll.set_propagate_natural_height(True)   # grow to fit, not clip the list
         body_scroll.set_child(body)
         card.append(body_scroll)
 
@@ -9798,6 +11152,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         btn_row.append(proceed_btn)
         card.append(btn_row)
 
+        self._prepare_popup_window(popup, overlay, card)
         overlay.append(card)
         popup.set_content(overlay)
         self._make_popup_text_selectable(popup)
@@ -9810,8 +11165,8 @@ class NEXISWindow(Adw.ApplicationWindow):
         if not self.sudo_ok:
             if continue_install:
                 self._recovery_prereq_note = (
-                    "Administrator authorization expired during the checks. Authenticate again, "
-                    "then press Continue.")
+                    "Administrator authorization is needed. Enter your password in the "
+                    "bar at the top and authenticate, then press Continue.")
                 self._close_recovery_popup(overlay)
                 self._show_recovery_install_overlay(
                     getattr(self, "_recovery_last_preflight", None))
@@ -9950,7 +11305,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         popup = Adw.Window(transient_for=self, modal=True,
                            title=("Repairing Kernel and Initramfs" if repair_kernel
                                   else "Preparing Nexis Recovery"))
-        popup.set_default_size(680, 560)
+        popup.set_default_size(590, -1)
         popup.set_resizable(True)
         popup.set_decorated(False)
 
@@ -10019,9 +11374,19 @@ class NEXISWindow(Adw.ApplicationWindow):
         button_row.append(close_button)
         card.append(button_row)
 
+        self._prepare_popup_window(popup, overlay, card)
         overlay.append(card)
         popup.set_content(overlay)
         popup.present()
+
+        # Package hooks can take several minutes without printing a numeric
+        # percentage (for example when rebuilding a Limine-managed initramfs).
+        # Keep the progress bar visibly active while the worker runs.
+        pulse_source = GLib.timeout_add(
+            100, lambda: (progress.pulse(), GLib.SOURCE_CONTINUE)[1])
+        progress.set_pulse_step(0.08)
+        progress.set_text("Working…")
+        progress_label.set_label("Download / installation progress: working…")
 
         def append_output(text, percent=None):
             def update():
@@ -10081,12 +11446,23 @@ class NEXISWindow(Adw.ApplicationWindow):
                         if not package_targets:
                             raise RuntimeError("kernel package owner is not a valid package identifier")
                         append_output(
-                            f"Reinstalling {package_targets[0]} and rebuilding initramfs with mkinitcpio…\n")
+                            f"Reinstalling {package_targets[0]} and rebuilding initramfs…\n")
                         commands = [
                             ["sudo", "-A", "pacman", "-S", "--noconfirm", "--",
                              package_targets[0]],
-                            ["sudo", "-A", "mkinitcpio", "-P"],
                         ]
+                        # CachyOS/Limine rebuilds initramfs in the package hook
+                        # and may not install mkinitcpio presets. Calling
+                        # `mkinitcpio -P` unconditionally then fails with
+                        # "No presets found" even though the hook succeeded.
+                        preset_dir = "/etc/mkinitcpio.d"
+                        has_presets = (os.path.isdir(preset_dir) and any(
+                            name.endswith(".preset") for name in os.listdir(preset_dir)))
+                        if has_presets:
+                            commands.append(["sudo", "-A", "mkinitcpio", "-P"])
+                        else:
+                            append_output(
+                                "No mkinitcpio presets found; the kernel package hook will rebuild the initramfs.\n")
                 except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
                     detail = f"Could not identify the installed kernel package: {exc}"
                     append_output(detail + "\n")
@@ -10128,19 +11504,28 @@ class NEXISWindow(Adw.ApplicationWindow):
             refreshed = None
             if succeeded:
                 try:
-                    refreshed = self._recovery_preflight()
+                    refreshed = self._recovery_preflight(
+                        on_progress=lambda message: append_output(
+                            f"Checking requirements: {message}\n"))
+                    if refreshed:
+                        for state, name, reason in refreshed["items"]:
+                            if state == "blocked":
+                                append_output(f"Blocked — {name}: {reason}\n")
                 except Exception as exc:
                     detail = f"Package installation completed, but the final checks failed: {exc}"
             GLib.idle_add(
                 self._finish_recovery_prerequisites, popup, close_button, progress,
-                progress_label, status_label, succeeded, refreshed, detail, output)
+                progress_label, status_label, succeeded, refreshed, detail, output,
+                pulse_source)
 
         self._start_tracked_worker(worker, name="nexis-recovery-prerequisites")
 
     def _finish_recovery_prerequisites(self, popup, close_button, progress,
                                        progress_label, status_label, succeeded,
-                                       preflight, detail, output):
+                                       preflight, detail, output, pulse_source=None):
         """Continue directly to installation after modal prerequisite setup."""
+        if pulse_source is not None:
+            GLib.source_remove(pulse_source)
         if succeeded and preflight and not preflight["packages"] and not preflight["blockers"]:
             progress.set_fraction(1.0); progress.set_text("100%")
             progress_label.set_label("Download / installation progress: 100% — complete")
@@ -10152,13 +11537,14 @@ class NEXISWindow(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
 
         if succeeded and preflight:
-            blocked = [name for state, name, _ in preflight["items"] if state == "blocked"]
+            blocked = [f"{name}: {reason}" for state, name, reason
+                       in preflight["items"] if state == "blocked"]
             missing = preflight["packages"]
             reasons = []
             if missing:
                 reasons.append("packages still missing: " + ", ".join(missing))
             if blocked:
-                reasons.append("system checks: " + ", ".join(blocked))
+                reasons.append("system checks: " + "; ".join(blocked))
             detail = "; ".join(reasons) or "a required Recovery check still failed"
         elif not detail:
             detail = "pacman could not complete the package transaction"
@@ -10258,8 +11644,9 @@ class NEXISWindow(Adw.ApplicationWindow):
         self._close_recovery_popup(overlay)
         if not self.sudo_ok:
             self._show_recovery_install_result(
-                "Administrator authorization expired",
-                "Authenticate again, then use Install Recovery System to start the Recovery setup.")
+                "Administrator authorization needed",
+                "Enter your password in the bar at the top and authenticate, then use "
+                "Install Recovery System to start the Recovery setup.")
             return GLib.SOURCE_REMOVE
         self._show_recovery_progress_overlay()
         return GLib.SOURCE_REMOVE
@@ -10282,7 +11669,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         # Installation used to be easy to miss because the only detailed
         # output was the main window's task area.  Keep the full progress and
         # the resulting file list in this modal instead.
-        popup.set_default_size(680, 720)
+        popup.set_default_size(560, -1)
         popup.set_resizable(True)
         popup.set_decorated(False)
         overlay = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -10393,6 +11780,7 @@ class NEXISWindow(Adw.ApplicationWindow):
         btn_row.append(self._recovery_close_btn)
         card.append(btn_row)
 
+        self._prepare_popup_window(popup, overlay, card)
         overlay.append(card)
         popup.set_content(overlay)
         popup.present()
@@ -11151,13 +12539,13 @@ class NEXISWindow(Adw.ApplicationWindow):
                 return None
             verification_status["INITRAMFS_VALIDATED"] = "VERIFIED"
             kernel_ok, kernel_uuid, _ = run(
-                ["findmnt", "-n", "-o", "UUID", "--target", str(kernel)])
+                ["sudo", "findmnt", "-n", "-o", "UUID", "--target", str(kernel)])
             mount_ok, kernel_mount, _ = run(
-                ["findmnt", "-n", "-o", "TARGET", "--target", str(kernel)])
+                ["sudo", "findmnt", "-n", "-o", "TARGET", "--target", str(kernel)])
             init_ok, init_uuid, _ = run(
-                ["findmnt", "-n", "-o", "UUID", "--target", str(initramfs)])
+                ["sudo", "findmnt", "-n", "-o", "UUID", "--target", str(initramfs)])
             init_mount_ok, init_mount, _ = run(
-                ["findmnt", "-n", "-o", "TARGET", "--target", str(initramfs)])
+                ["sudo", "findmnt", "-n", "-o", "TARGET", "--target", str(initramfs)])
             if not all((kernel_ok, mount_ok, init_ok, init_mount_ok,
                         kernel_uuid.strip(), init_uuid.strip())):
                 return None
@@ -11168,7 +12556,22 @@ class NEXISWindow(Adw.ApplicationWindow):
             if any(path == ".." or path.startswith("../") for path in
                    (kernel_rel, init_rel)):
                 return None
+
+            def fs_info(target):
+                """(filesystem type, btrfs subvolume prefix like '/@' or '')."""
+                found, text, _ = run(["sudo", "findmnt", "-n", "-o", "FSTYPE,FSROOT",
+                                      "--target", str(target)])
+                parts = text.split(None, 1) if found else []
+                fstype = parts[0].lower() if parts else ""
+                fsroot = parts[1].strip() if len(parts) > 1 else "/"
+                prefix = (fsroot.rstrip("/")
+                          if fstype == "btrfs" and fsroot not in ("", "/") else "")
+                return fstype, prefix
+            kernel_fstype, kernel_prefix = fs_info(kernel)
+            init_fstype, init_prefix = fs_info(initramfs)
             return {
+                "kernel_fstype": kernel_fstype, "kernel_fsprefix": kernel_prefix,
+                "init_fstype": init_fstype, "init_fsprefix": init_prefix,
                 "kernel": kernel,
                 "initramfs": initramfs,
                 "kernel_uuid": kernel_uuid.strip(),
@@ -11182,22 +12585,15 @@ class NEXISWindow(Adw.ApplicationWindow):
                 "kernel_is_eac": selected["eac"],
             }
 
-        def recovery_cmdline():
+        def recovery_cmdline(target_loader=None):
             ok, root_uuid, _ = run(["findmnt", "-n", "-o", "UUID", "/"])
             if not ok or not root_uuid.strip():
                 return None
             try:
                 args = shlex.split(Path("/proc/cmdline").read_text().strip())
-            except OSError:
+            except (OSError, ValueError):
                 args = []
-            args = [arg for arg in args
-                    if not arg.startswith("systemd.unit=")
-                    and not arg.startswith("nexis_recovery")]
-            if not any(arg.startswith("root=") for arg in args):
-                args.append(f"root=UUID={root_uuid.strip()}")
-            args.extend(("nexis_recovery=1",
-                         "systemd.unit=nexis-recovery-tty.service"))
-            return " ".join(shlex.quote(arg) for arg in args)
+            return self._build_recovery_cmdline(args, root_uuid.strip(), target_loader)
 
         def detect_bootloader():
             if boot_override:
@@ -11495,7 +12891,7 @@ class NEXISWindow(Adw.ApplicationWindow):
                 elif step_id == "register_efi_entry":
                     loader, boot_entry_path = detect_bootloader()
                     kernel_info = recovery_kernel_paths()
-                    cmdline = recovery_cmdline()
+                    cmdline = recovery_cmdline(loader)
                     if not loader:
                         status("Could not detect Limine, systemd-boot, or GRUB")
                         ok = False
@@ -11565,16 +12961,32 @@ class NEXISWindow(Adw.ApplicationWindow):
                                 existing = "#!/bin/sh\nexec tail -n +3 $0\n"
                             marker_start = "# NEXIS-RECOVERY-BEGIN"
                             marker_end = "# NEXIS-RECOVERY-END"
+                            # Load the filesystem drivers the kernel/initramfs actually
+                            # live on (a missing one means "file not found" at boot).
+                            grub_fs_modules = []
+                            for fstype in (k.get("kernel_fstype"), k.get("init_fstype")):
+                                module = {"btrfs": "btrfs", "ext2": "ext2", "ext3": "ext2",
+                                          "ext4": "ext2", "xfs": "xfs", "vfat": "fat",
+                                          "f2fs": "f2fs"}.get(fstype or "")
+                                if module and module not in grub_fs_modules:
+                                    grub_fs_modules.append(module)
+                            if not grub_fs_modules:
+                                grub_fs_modules = ["ext2", "btrfs"]     # filesystem unknown
+                            insmod_lines = "".join(f"  insmod {m}\n" for m in grub_fs_modules)
+                            # On a btrfs subvolume root (CachyOS default) GRUB sees the
+                            # top level of the filesystem, so paths need the subvolume,
+                            # e.g. /@/boot/vmlinuz-linux-cachyos.
+                            kernel_path = f"{k.get('kernel_fsprefix', '')}/{k['kernel_rel']}"
+                            initrd_path = f"{k.get('init_fsprefix', '')}/{k['init_rel']}"
                             block = (
                                 f"{marker_start}\n"
                                 "menuentry 'Nexis Recovery' {\n"
                                 "  insmod part_gpt\n"
-                                "  insmod ext2\n"
-                                "  insmod btrfs\n"
+                                f"{insmod_lines}"
                                 f"  search --no-floppy --fs-uuid --set=root {k['kernel_uuid']}\n"
-                                f"  linux /{k['kernel_rel']} {cmdline}\n"
+                                f"  linux {kernel_path} {cmdline}\n"
                                 f"  search --no-floppy --fs-uuid --set=root {k['init_uuid']}\n"
-                                f"  initrd /{k['init_rel']}\n"
+                                f"  initrd {initrd_path}\n"
                                 "}\n"
                                 f"{marker_end}\n"
                             )
@@ -11792,6 +13204,8 @@ class NEXISWindow(Adw.ApplicationWindow):
                         "[Unit]\n"
                         "Description=Nexis Recovery after a critical boot health finding\n"
                         "After=multi-user.target nexis-recovery.service\n"
+                        "OnFailure=graphical.target\n"
+                        "Conflicts=getty@tty1.service display-manager.service\n"
                         "\n"
                         "[Service]\n"
                         "Type=idle\n"
@@ -11821,6 +13235,7 @@ class NEXISWindow(Adw.ApplicationWindow):
                         "Description=Nexis Recovery — interactive repair terminal\n"
                         "After=local-fs.target sysinit.target\n"
                         "ConditionKernelCommandLine=nexis_recovery\n"
+                        "OnFailure=graphical.target\n"
                         "Conflicts=getty@tty1.service display-manager.service\n"
                         "\n"
                         "[Service]\n"
@@ -12124,6 +13539,8 @@ class NEXISWindow(Adw.ApplicationWindow):
                 self._recovery_progress_label.set_label(
                     "Download / installation progress: stopped — see error details")
             self._refresh_recovery_status()
+            if not errors and self._recovery_installed:
+                self._recovery_take_snapshot(automatic=True)
 
         if lock_file is not None:
             import fcntl
@@ -12135,27 +13552,104 @@ class NEXISWindow(Adw.ApplicationWindow):
 
     # ── Recovery actions ──────────────────────────────────────────────────────
 
-    def _recovery_uninstall(self, confirmed=False, confirmed_manifest=None):
+    def _show_recovery_uninstall_password_dialog(self, on_authorized):
+        """Authenticate Recovery Uninstall locally without changing the sudo bar."""
+        popup = Adw.Window(transient_for=self, modal=True,
+                           title="Authorize Recovery Uninstall")
+        popup.set_default_size(460, -1)
+        popup.set_resizable(False)
+        popup.set_decorated(False)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.add_css_class("sound-wizard-card")
+        box.set_margin_top(22); box.set_margin_bottom(22)
+        box.set_margin_start(22); box.set_margin_end(22)
+        self._prepare_popup_window(popup, None, box)
+        title = Gtk.Label(label="Authorize Recovery Uninstall")
+        title.add_css_class("sound-wizard-title")
+        message = Gtk.Label(
+            label="Enter your sudo password to remove Nexis Recovery. "
+                  "This does not change the shared authentication bar.")
+        message.add_css_class("recovery-sub")
+        message.set_wrap(True); message.set_xalign(0)
+        entry = Gtk.Entry()
+        entry.set_visibility(False)
+        entry.set_placeholder_text("sudo password")
+        entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        entry.set_input_hints(Gtk.InputHints.NO_SPELLCHECK | Gtk.InputHints.PRIVATE)
+        error = Gtk.Label(label="")
+        error.add_css_class("recovery-err")
+        error.set_wrap(True); error.set_xalign(0); error.set_visible(False)
+        spinner = Gtk.Spinner()
+        spinner.set_visible(False)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cancel = Gtk.Button(label="Cancel")
+        authorize = Gtk.Button(label="Authorize and uninstall")
+        authorize.add_css_class("destructive-action")
+        buttons.append(cancel); buttons.append(authorize)
+        box.append(title); box.append(message); box.append(entry)
+        box.append(error); box.append(spinner); box.append(buttons)
+        popup.set_content(box)
+
+        def submit(*_args):
+            password = entry.get_text()
+            if not password:
+                error.set_label("Enter your sudo password.")
+                error.set_visible(True)
+                return
+            entry.set_sensitive(False); authorize.set_sensitive(False)
+            cancel.set_sensitive(False); spinner.set_visible(True); spinner.start()
+            error.set_visible(False)
+
+            def worker():
+                ok, detail = self._verify_sudo_password(password)
+
+                def finish_auth():
+                    spinner.stop(); spinner.set_visible(False)
+                    if ok:
+                        popup.close()
+                        on_authorized(password)
+                    else:
+                        entry.set_sensitive(True); authorize.set_sensitive(True)
+                        cancel.set_sensitive(True)
+                        error.set_label("Authentication failed" +
+                                        (f": {' '.join(detail.split())[:180]}"
+                                         if detail else "."))
+                        error.set_visible(True); entry.grab_focus()
+                    return GLib.SOURCE_REMOVE
+
+                GLib.idle_add(finish_auth)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        authorize.connect("clicked", submit)
+        entry.connect("activate", submit)
+        cancel.connect("clicked", lambda *_: popup.close())
+        popup.present()
+        GLib.idle_add(lambda: (entry.grab_focus(), False)[1])
+
+    def _recovery_uninstall(self, confirmed=False, confirmed_manifest=None,
+                            sudo_validated=False, sudo_password=None):
         """Remove the installed Recovery files and native menu entry."""
-        if not self._require_sudo(): return
-        self._term_write("\n--- Uninstalling Nexis Recovery ---\n", "info")
         manifest_path = "/usr/lib/nexis/recovery-install.json"
+        # Recovery uninstall is fully independent of the sudo auth bar and of
+        # the askpass popup: it uses only the password typed in its own dialog.
+        manifest_env = os.environ.copy()
+        manifest_env.pop("SUDO_ASKPASS", None)
+        manifest_env.pop("NEXIS_SUDO_ASKPASS_SOCKET", None)
         try:
             import json, re, shlex
-            manifest_env = os.environ.copy()
-            manifest_env["SUDO_ASKPASS"] = self._sudo_askpass_path
-            manifest_env["NEXIS_SUDO_ASKPASS_SOCKET"] = self._sudo_askpass_socket
-            manifest = json.loads(subprocess.check_output(
-                ["sudo", "-A", "cat", manifest_path], text=True,
-                env=manifest_env))
+            with open(manifest_path, encoding="utf-8") as manifest_file:
+                manifest = json.load(manifest_file)
         except Exception:
             manifest = {}
         manifest = self._validate_recovery_manifest(manifest)
         if manifest is None:
-            self._term_write(
-                "Cannot safely uninstall Recovery: its install manifest is missing or invalid. "
-                "No files were removed; repair/reinstall Recovery first, or inspect "
-                "/usr/lib/nexis/recovery-install.json manually.\n", "err")
+            if self._recovery_leftover_paths():
+                self._recovery_cleanup_leftovers()
+            else:
+                self._term_write("No Nexis Recovery files were found.\n", "ok")
+                self._refresh_recovery_status()
             return
         if confirmed_manifest is not None and manifest != confirmed_manifest:
             self._term_write(
@@ -12173,140 +13667,198 @@ class NEXISWindow(Adw.ApplicationWindow):
             ]
             if manifest.get("grub_config_path"):
                 targets.append(manifest["grub_config_path"])
+            targets.extend(self._RECOVERY_DIRS)
+            targets.append(manifest_path)
             self._confirm_managed_action(
                 "recovery_uninstall", targets,
                 lambda: self._recovery_uninstall(
                     confirmed=True, confirmed_manifest=manifest))
             return
+        if not sudo_validated:
+            self._show_recovery_uninstall_password_dialog(
+                lambda pw: self._recovery_uninstall(
+                    confirmed=True, confirmed_manifest=manifest,
+                    sudo_validated=True, sudo_password=pw))
+            return
+        self._term_write("\n--- Uninstalling Nexis Recovery ---\n", "info")
         loader = manifest.get("loader")
         entry = manifest.get("boot_entry_path")
-        try:
-            ownership = subprocess.run(
-                ["sudo", "-A", "stat", "-c", "%u:%a", manifest_path],
-                capture_output=True, text=True, timeout=10, env=manifest_env)
-            owner, mode = ownership.stdout.strip().split(":", 1)
-            target_is_link = subprocess.run(
-                ["sudo", "-A", "test", "-L", entry],
-                timeout=10, env=manifest_env).returncode == 0
-            if (ownership.returncode != 0 or owner != "0"
-                    or int(mode, 8) & 0o022 or target_is_link):
-                raise ValueError("unsafe manifest ownership, mode, or boot-entry symlink")
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            self._term_write(
-                "Cannot safely uninstall Recovery: the manifest or boot-entry target "
-                "does not meet ownership/symlink safety checks. No files were removed.\n",
-                "err")
-            return
-        # Revalidate the ESP at uninstall time. A previously valid manifest
-        # does not prove that the mount or any directory in its destination
-        # chain is still the same safe filesystem.
-        efi_mount = manifest["efi_mount"]
-        efi_core = manifest["efi_core_path"]
-        try:
-            if not os.path.ismount(efi_mount):
-                raise ValueError("EFI path is no longer an active mountpoint")
-            mount_check = subprocess.run(
-                ["sudo", "-A", "findmnt", "-n", "-o", "TARGET,FSTYPE,OPTIONS",
-                 "--target", efi_mount],
-                capture_output=True, text=True, timeout=10, env=manifest_env)
-            fields = mount_check.stdout.split()
-            if mount_check.returncode != 0 or len(fields) < 3:
-                raise ValueError("could not identify the EFI filesystem")
-            mount_target, fstype, options = fields[0], fields[1].lower(), fields[2].split(",")
-            if os.path.realpath(mount_target) != os.path.realpath(efi_mount):
-                raise ValueError("EFI path resolves to a different mount")
-            if fstype not in {"vfat", "fat", "msdos"} or "rw" not in options:
-                raise ValueError("EFI filesystem is not a writable FAT mount")
-            path_check = (
-                "import os,stat,sys\n"
-                "mount,target=sys.argv[1:]\n"
-                "expected=os.path.join(mount,'EFI','nexis','nexis-core')\n"
-                "if target!=expected: raise SystemExit('EFI target differs from manifest layout')\n"
-                "if not os.path.ismount(mount): raise SystemExit('EFI mountpoint changed')\n"
-                "root=os.path.realpath(mount)\n"
-                "if os.path.commonpath((os.path.realpath(target),root))!=root: raise SystemExit('EFI target escaped mountpoint')\n"
-                "cur=mount\n"
-                "for part in ('EFI','nexis','nexis-core'):\n"
-                " cur=os.path.join(cur,part)\n"
-                " try: st=os.lstat(cur)\n"
-                " except FileNotFoundError: break\n"
-                " if not stat.S_ISDIR(st.st_mode): raise SystemExit('unexpected EFI path type: '+cur)\n"
-            )
-            path_check_result = subprocess.run(
-                ["sudo", "-A", "python3", "-c", path_check, efi_mount, efi_core],
-                capture_output=True, text=True, timeout=10, env=manifest_env)
-            if path_check_result.returncode != 0:
-                raise ValueError(path_check_result.stderr.strip()
-                                 or "unsafe EFI destination path")
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            self._term_write(
-                "Cannot safely uninstall Recovery: EFI mount/path validation failed "
-                f"({exc}). No files were removed.\n", "err")
-            return
-        commands = [
-            ["sudo", "-A", "systemctl", "stop", "nexis-plasma-watch.service",
-             "nexis-plasma-recovery.service", "nexis-recovery.service",
-             "nexis-recovery-tty.service", "nexis-recovery-boot-failure.service"],
-            ["sudo", "-A", "systemctl", "disable", "nexis-plasma-watch.service",
-             "nexis-recovery.service", "nexis-recovery-tty.service",
-             "nexis-recovery-boot-failure.service"],
-            ["sudo", "-A", "rm", "-f",
-             "/usr/lib/systemd/system/nexis-recovery.service",
-             "/usr/lib/systemd/system/nexis-recovery-tty.service",
-             "/usr/lib/systemd/system/nexis-recovery-boot-failure.service",
-             "/usr/lib/systemd/system/nexis-plasma-watch.service",
-             "/usr/lib/systemd/system/nexis-plasma-recovery.service"],
-        ]
-        if loader == "limine":
-            remove_block = (
-                "import re,sys; p=sys.argv[1]; "
-                "s=open(p,encoding='utf-8').read(); "
-                "s=re.sub(r'(?ms)^# NEXIS-RECOVERY-BEGIN\\n.*?^# NEXIS-RECOVERY-END\\n?', '', s); "
-                "open(p,'w',encoding='utf-8').write(s.rstrip()+'\\n')")
-            commands.append(
-                ["sudo", "-A", "python3", "-c", remove_block, entry])
-        elif loader == "grub":
-            custom = "/etc/grub.d/40_custom"
-            remove_block = (
-                "import re,sys; p=sys.argv[1]; "
-                "s=open(p,encoding='utf-8').read(); "
-                "s=re.sub(r'(?ms)^# NEXIS-RECOVERY-BEGIN\\n.*?^# NEXIS-RECOVERY-END\\n?', '', s); "
-                "open(p,'w',encoding='utf-8').write(s.rstrip()+'\\n')")
-            commands.append(
-                ["sudo", "-A", "python3", "-c", remove_block, custom])
-            grub_cfg = manifest.get("grub_config_path", "/boot/grub/grub.cfg")
-            if grub_cfg in ("/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"):
-                commands.append(["sudo", "-A", "grub-mkconfig", "-o", grub_cfg])
-        elif loader == "systemd-boot" and entry:
-            commands.append(["sudo", "-A", "rm", "-f", entry])
-        efi_core = manifest.get("efi_core_path")
-        if efi_core and os.path.normpath(efi_core).endswith("/EFI/nexis/nexis-core"):
-            # The manifest owns this Recovery payload directory, not its
-            # /EFI/nexis parent (which may contain files from another tool).
-            commands.append(["sudo", "-A", "rm", "-rf", efi_core])
-        # /usr/lib/nexis is shared with the main application. In particular,
-        # its nexis-core subtree is used by the GUI as well as Recovery, so
-        # uninstall only the Recovery manifest and leave the shared tree in
-        # place. Recovery logs and snapshots are retained because older
-        # manifests do not record whether those directories predated install.
-        commands.extend([
-            ["sudo", "-A", "rm", "-f", manifest_path],
-            ["sudo", "-A", "systemctl", "daemon-reload"],
-        ])
-        def uninstall_done(success):
-            if success:
-                self._term_write("Nexis Recovery uninstalled.\n", "ok")
-            else:
-                self._term_write(
-                    "Recovery uninstall stopped after a command failed; inspect the output before retrying.\n",
-                    "err")
-            GLib.idle_add(self._refresh_recovery_status)
-        self._run_internal_command_sequence(
-            commands, on_done=uninstall_done, continue_on_failure_indices={0, 1})
 
-    def _recovery_take_snapshot(self):
+        # The dialog's password lives only in this holder, only until the
+        # uninstall finishes or aborts. Each privileged call gets it on sudo's
+        # stdin (-S, ignoring any cached ticket with -k), so no askpass popup,
+        # no shared sudo ticket and no sudo-bar state is involved.
+        pw_holder = [sudo_password]
+
+        def sudo_run(argv, timeout):
+            return subprocess.run(
+                ["sudo", "-S", "-k", "-p", ""] + list(argv),
+                input=(pw_holder[0] or "") + "\n", capture_output=True,
+                text=True, timeout=timeout, env=manifest_env)
+
+        # The sudo checks below block while sudo runs, so they must not run on
+        # the GTK main thread (that froze the window). Run them in a worker
+        # thread and continue on the main thread when they finish.
+        def validate():
+            err = None
+            try:
+                ownership = sudo_run(["stat", "-c", "%u:%a", manifest_path], 30)
+                owner, mode = ownership.stdout.strip().split(":", 1)
+                target_is_link = sudo_run(["test", "-L", entry], 20).returncode == 0
+                if ownership.returncode != 0:
+                    raise ValueError("sudo could not stat the manifest (sudo failed or was cancelled)")
+                if owner != "0":
+                    raise ValueError(f"manifest is owned by uid {owner}, not root")
+                if int(mode, 8) & 0o022:
+                    raise ValueError(f"manifest mode {mode} is group/world-writable")
+                if target_is_link:
+                    raise ValueError(f"boot entry {entry} is a symlink")
+            except subprocess.TimeoutExpired:
+                err = ("Cannot uninstall Recovery: a sudo check timed out. "
+                       "No files were removed; try again.\n")
+            except (OSError, ValueError) as exc:
+                err = ("Cannot safely uninstall Recovery: the manifest or boot-entry target "
+                       f"failed its ownership/symlink check ({exc}). No files were removed.\n")
+            if err is None:
+                # Revalidate the ESP at uninstall time. A previously valid manifest
+                # does not prove that the mount or any directory in its destination
+                # chain is still the same safe filesystem.
+                efi_mount = manifest["efi_mount"]
+                efi_core = manifest["efi_core_path"]
+                try:
+                    if not os.path.ismount(efi_mount):
+                        raise ValueError("EFI path is no longer an active mountpoint")
+                    mount_check = sudo_run(
+                        ["findmnt", "-n", "-o", "TARGET,FSTYPE,OPTIONS",
+                         "--target", efi_mount], 20)
+                    fields = mount_check.stdout.split()
+                    if mount_check.returncode != 0 or len(fields) < 3:
+                        raise ValueError("could not identify the EFI filesystem")
+                    mount_target, fstype, options = fields[0], fields[1].lower(), fields[2].split(",")
+                    if os.path.realpath(mount_target) != os.path.realpath(efi_mount):
+                        raise ValueError("EFI path resolves to a different mount")
+                    if fstype not in {"vfat", "fat", "msdos"} or "rw" not in options:
+                        raise ValueError("EFI filesystem is not a writable FAT mount")
+                    path_check = (
+                        "import os,stat,sys\n"
+                        "mount,target=sys.argv[1:]\n"
+                        "expected=os.path.join(mount,'EFI','nexis','nexis-core')\n"
+                        "if target!=expected: raise SystemExit('EFI target differs from manifest layout')\n"
+                        "if not os.path.ismount(mount): raise SystemExit('EFI mountpoint changed')\n"
+                        "root=os.path.realpath(mount)\n"
+                        "if os.path.commonpath((os.path.realpath(target),root))!=root: raise SystemExit('EFI target escaped mountpoint')\n"
+                        "cur=mount\n"
+                        "for part in ('EFI','nexis','nexis-core'):\n"
+                        " cur=os.path.join(cur,part)\n"
+                        " try: st=os.lstat(cur)\n"
+                        " except FileNotFoundError: break\n"
+                        " if not stat.S_ISDIR(st.st_mode): raise SystemExit('unexpected EFI path type: '+cur)\n"
+                    )
+                    path_check_result = sudo_run(
+                        ["python3", "-c", path_check, efi_mount, efi_core], 20)
+                    if path_check_result.returncode != 0:
+                        raise ValueError(path_check_result.stderr.strip()
+                                         or "unsafe EFI destination path")
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    err = ("Cannot safely uninstall Recovery: EFI mount/path validation failed "
+                           f"({exc}). No files were removed.\n")
+            GLib.idle_add(done, err)
+
+        def done(err):
+            if err:
+                pw_holder[0] = None
+                self._term_write(err, "err")
+            else:
+                proceed()
+            return GLib.SOURCE_REMOVE
+
+        def proceed():
+            commands = [
+                ["sudo", "-A", "systemctl", "stop", "nexis-plasma-watch.service",
+                 "nexis-plasma-recovery.service", "nexis-recovery.service",
+                 "nexis-recovery-tty.service", "nexis-recovery-boot-failure.service"],
+                ["sudo", "-A", "systemctl", "disable", "nexis-plasma-watch.service",
+                 "nexis-recovery.service", "nexis-recovery-tty.service",
+                 "nexis-recovery-boot-failure.service"],
+                ["sudo", "-A", "rm", "-f",
+                 "/usr/lib/systemd/system/nexis-recovery.service",
+                 "/usr/lib/systemd/system/nexis-recovery-tty.service",
+                 "/usr/lib/systemd/system/nexis-recovery-boot-failure.service",
+                 "/usr/lib/systemd/system/nexis-plasma-watch.service",
+                 "/usr/lib/systemd/system/nexis-plasma-recovery.service"],
+            ]
+            if loader == "limine":
+                remove_block = (
+                    "import re,sys; p=sys.argv[1]; "
+                    "s=open(p,encoding='utf-8').read(); "
+                    "t,n=re.subn(r'(?ms)^# NEXIS-RECOVERY-BEGIN\\n.*?^# NEXIS-RECOVERY-END\\n?', '', s); "
+                    "n and open(p,'w',encoding='utf-8').write(t.rstrip()+'\\n')")
+                commands.append(
+                    ["sudo", "-A", "python3", "-c", remove_block, entry])
+            elif loader == "grub":
+                custom = "/etc/grub.d/40_custom"
+                remove_block = (
+                    "import re,sys; p=sys.argv[1]; "
+                    "s=open(p,encoding='utf-8').read(); "
+                    "t,n=re.subn(r'(?ms)^# NEXIS-RECOVERY-BEGIN\\n.*?^# NEXIS-RECOVERY-END\\n?', '', s); "
+                    "n and open(p,'w',encoding='utf-8').write(t.rstrip()+'\\n')")
+                commands.append(
+                    ["sudo", "-A", "python3", "-c", remove_block, custom])
+                grub_cfg = manifest.get("grub_config_path", "/boot/grub/grub.cfg")
+                if grub_cfg in ("/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"):
+                    commands.append(["sudo", "-A", "grub-mkconfig", "-o", grub_cfg])
+            elif loader == "systemd-boot" and entry:
+                commands.append(["sudo", "-A", "rm", "-f", entry])
+            efi_core = manifest.get("efi_core_path")
+            # Only ever delete exactly <ESP>/EFI/nexis/nexis-core: the Recovery
+            # copy on the EFI partition. Never anything under /usr (the shared
+            # /usr/lib/nexis/nexis-core used by the GUI), never /EFI/nexis itself
+            # (may hold files from another tool), and never across filesystems.
+            expected_efi_core = os.path.join(
+                manifest["efi_mount"], "EFI", "nexis", "nexis-core")
+            if (efi_core == expected_efi_core
+                    and not efi_core.startswith(("/usr/", "/home/", "/var/", "/etc/"))):
+                commands.append(["sudo", "-A", "rm", "-rf", "--one-file-system",
+                                 "--", efi_core])
+            elif efi_core:
+                self._term_write(
+                    f"Skipped removing {efi_core}: not the expected Recovery EFI path.\n",
+                    "err")
+            # /usr/lib/nexis/nexis-core is shared with the main application, so
+            # it is left in place. Everything else Recovery created goes: its
+            # state/snapshots, logs and private venv (fixed, Recovery-named
+            # directories), then the manifest last so a failed run can be retried.
+            commands.append(
+                ["sudo", "-A", "rm", "-rf", "--one-file-system", "--"]
+                + list(self._RECOVERY_DIRS))
+            commands.extend([
+                ["sudo", "-A", "rm", "-f", manifest_path],
+                ["sudo", "-A", "rmdir", "--ignore-fail-on-non-empty", "/usr/lib/nexis"],
+                ["sudo", "-A", "systemctl", "daemon-reload"],
+            ])
+            # Each separate `sudo -A` started by the command runner is a new
+            # session with its own sudo ticket, so ~8 commands meant ~8 password
+            # popups (and any cancel/timeout aborted the uninstall). Run the whole
+            # removal as ONE privileged shell instead. Same steps, same order,
+            # same failure rule: the first two (stop/disable) may fail, the rest
+            # are chained with && and stop at the first failure.
+            def _plain(argv):
+                argv = list(argv)
+                if argv[:2] == ["sudo", "-A"]:
+                    argv = argv[2:]
+                return shlex.join(argv)
+            script = (_plain(commands[0]) + "; " + _plain(commands[1]) + "; "
+                      + " && ".join(_plain(c) for c in commands[2:]))
+            password, pw_holder[0] = pw_holder[0], None
+            self._recovery_run_privileged_script(script, password)
+
+        threading.Thread(target=validate, daemon=True).start()
+
+    def _recovery_take_snapshot(self, automatic=False):
         if not self._require_sudo(): return
-        self._term_write("\n--- Taking system snapshot ---\n", "info")
+        heading = ("\n--- Creating the first Recovery snapshot ---\n" if automatic
+                   else "\n--- Taking system snapshot ---\n")
+        self._term_write(heading, "info")
         # Use the real system-wide core (/usr/lib/nexis/nexis-core,
         # world-readable at 755) rather than the local staging copy —
         # matches _check_nexis_core_installed, which now reports
@@ -12328,10 +13880,27 @@ class NEXISWindow(Adw.ApplicationWindow):
             pass
         snapshot_dir = "/var/lib/nexis-recovery/snapshots"
         argv = ["sudo", "-A", "env", "HOME=/var/lib/nexis-recovery",
+                "NEXIS_LOG_DIR=/var/log/nexis-recovery",
                 f"NEXIS_SNAPSHOT_DIR={snapshot_dir}", f"PYTHONPATH={core_dir}",
                 python, "-m", "nexis.cli", "snapshot", "take"]
+
+        def snapshot_after_auth(authenticated):
+            if not authenticated:
+                self._term_write(
+                    "Sudo authentication failed or was cancelled. Enter your password in the sudo bar, then retry the snapshot.\n",
+                    "err")
+                self._reset_sudo_bar()
+                self._show_sudo_required_overlay()
+                return
+            self._run_internal_command(
+                argv, on_done=lambda _success: GLib.idle_add(
+                    self._refresh_recovery_status))
+
+        # Do an explicit, non-interactive validation first. If sudo's cached
+        # credentials expired, -A invokes Nexis's GUI askpass dialog before
+        # the snapshot command starts instead of failing without context.
         self._run_internal_command(
-            argv, on_done=lambda _success: GLib.idle_add(self._refresh_recovery_status))
+            ["sudo", "-A", "-v"], on_done=snapshot_after_auth)
 
     def _recovery_check_system(self):
         self._term_write("\n--- Nexis System Check ---\n", "info")
@@ -12348,7 +13917,8 @@ class NEXISWindow(Adw.ApplicationWindow):
                 python = json.load(f).get("python", python)
         except (OSError, ValueError):
             pass
-        argv = ["sudo", "-A", "env",
+        argv = ["sudo", "-A", "env", "HOME=/var/lib/nexis-recovery",
+                "NEXIS_LOG_DIR=/var/log/nexis-recovery",
                 "NEXIS_SNAPSHOT_DIR=/var/lib/nexis-recovery/snapshots",
                 f"PYTHONPATH={core_dir}", python, "-m", "nexis.cli", "check"]
         self._run_internal_command(argv, cwd=core_dir)
@@ -13368,7 +14938,8 @@ def valid_manifest(m):
     if loader=="grub":
         if entry!="/etc/grub.d/40_custom" or m.get("grub_config_path") not in ("/boot/grub/grub.cfg","/boot/grub2/grub.cfg"): return None
     elif loader=="systemd-boot":
-        if entry!=os.path.join(mount,"loader","entries","nexis-recovery.conf"): return None
+        if entry not in {os.path.join(b,"loader","entries","nexis-recovery.conf")
+                         for b in (mount,"/boot","/efi","/boot/efi")}: return None
     else:
         allowed=("/boot/limine.conf","/boot/limine/limine.conf","/limine/limine.conf","/limine.conf",
                  os.path.join(mount,"EFI","LIMINE","limine.conf"),os.path.join(mount,"EFI","limine","limine.conf"),os.path.join(mount,"EFI","BOOT","limine.conf"))
@@ -13379,9 +14950,11 @@ loader=m.get("loader"); entry=m.get("boot_entry_path")
 def strip_marked(path):
     try:
         with open(path, encoding="utf-8") as f: text=f.read()
-        text=re.sub(r"(?ms)^# NEXIS-RECOVERY-BEGIN\n.*?^# NEXIS-RECOVERY-END\n?", "", text)
+        text,count=re.subn(r"(?ms)^# NEXIS-RECOVERY-BEGIN\n.*?^# NEXIS-RECOVERY-END\n?", "", text)
+        if not count: return False
         with open(path, "w", encoding="utf-8") as f: f.write(text.rstrip()+"\n")
-    except OSError: pass
+        return True
+    except OSError: return False
 if loader == "limine" and entry: strip_marked(entry)
 elif loader == "grub":
     strip_marked("/etc/grub.d/40_custom")
@@ -13391,6 +14964,26 @@ elif loader == "grub":
 elif loader == "systemd-boot" and entry:
     try: os.unlink(entry)
     except OSError: pass
+if not m:
+    # Manifest missing/invalid: a boot-menu entry pointing at services that are
+    # about to be deleted would be left behind. Remove only entries that carry
+    # Nexis' own marker, or the nexis-recovery.conf file itself.
+    cands=["/boot/limine.conf","/boot/limine/limine.conf","/limine/limine.conf","/limine.conf"]
+    for b in ("/efi","/boot/efi","/boot"):
+        if not os.path.ismount(b): continue
+        cands+=[os.path.join(b,"EFI","LIMINE","limine.conf"),os.path.join(b,"EFI","limine","limine.conf"),
+                os.path.join(b,"EFI","BOOT","limine.conf")]
+        sd=os.path.join(b,"loader","entries","nexis-recovery.conf")
+        if os.path.isfile(sd) and not os.path.islink(sd):
+            try: os.unlink(sd)
+            except OSError: pass
+    for c in dict.fromkeys(cands):
+        if os.path.isfile(c) and not os.path.islink(c): strip_marked(c)
+    if os.path.isfile("/etc/grub.d/40_custom") and strip_marked("/etc/grub.d/40_custom"):
+        for cfg in ("/boot/grub/grub.cfg","/boot/grub2/grub.cfg"):
+            if os.path.isfile(cfg):
+                subprocess.run(["grub-mkconfig","-o",cfg],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                break
 efi=m.get("efi_core_path", "")
 def remove_efi_core(path):
     # The manifest is treated as untrusted input.  Remove the recovery
@@ -13530,7 +15123,7 @@ subprocess.run(["rm", "-rf", "/var/log/nexis-recovery", "/var/lib/nexis-recovery
 # ─── Entry ───────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import atexit, shutil as _shutil
+    import atexit, sys, shutil as _shutil
     _askpass = os.path.expanduser("~/.cache/nexis-askpass.sh")
     _shim_dir = os.path.expanduser("~/.cache/nexis-sudo-shim")
     def _cleanup():
@@ -13549,15 +15142,15 @@ if __name__ == "__main__":
             pass
     atexit.register(_cleanup)
 
+    # GTK 4.10+ deprecates widgets this app still (correctly) uses, such as
+    # Gtk.ComboBoxText. Hide only those notices so the terminal stays readable.
+    import warnings
+    warnings.filterwarnings("ignore", message=r"Gtk\..* is deprecated")
+    warnings.filterwarnings("ignore", message=r"Adw\..* is deprecated")
+
     app = NEXISApp()
-    app.run()
-# TEMP: check GdkPixbuf available
-import gi
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf
-
-# ── Embedded nexis-core (base64-encoded zip) ──────────────────────────────────
-# This is nexis-core bundled into nexis.py so no external file is needed.
-# Extracted automatically during Recovery System installation.
-
-print("GdkPixbuf OK")
+    try:
+        sys.exit(app.run(sys.argv))
+    except KeyboardInterrupt:
+        # Ctrl+C in the terminal: quit quietly instead of dumping a traceback.
+        sys.exit(130)
