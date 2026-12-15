@@ -20,7 +20,7 @@ NEXIS combines a GTK4 desktop application with an independent Python recovery en
 ---
 
 > [!NOTE]
-> **NEXIS v9.5.1** This release has passed the maintainer's direct acceptance testing on the target system. The automated regression suite also covers the application, embedded Core, archive validation, command interfaces, diagnostics, snapshots and recovery logic. Stable 1 describes the tested release state; it does not imply compatibility with every Linux distribution, firmware, filesystem or hardware configuration.
+> **NEXIS v9.5.1** This release has passed the maintainer's direct acceptance testing on the target system. The automated regression suite also covers the application, embedded Core, archive validation, command interfaces, diagnostics, snapshots and recovery logic.  v9.5.1 describes the tested release state; it does not imply compatibility with every Linux distribution, firmware, filesystem or hardware configuration.
 
 > [!CAUTION]
 > **NEXIS Recovery is not a standalone rescue operating system.** Its boot entry starts the Linux kernel and root filesystem already installed on the machine. It cannot start if the selected bootloader, kernel, or root filesystem is unavailable. Do not treat it as the only recovery method.
