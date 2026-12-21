@@ -6,7 +6,7 @@
 
 NEXIS combines a GTK4 desktop application with an independent Python recovery engine. It provides package and application management, GPU driver setup, system repair workflows, integrity checks, diagnostics, snapshots, and a text-based Recovery path that uses the system's existing kernel, root filesystem, and bootloader.
 
-![Status](https://img.shields.io/badge/status-stable%200-success?style=for-the-badge)
+![Status](https://img.shields.io/badge/status-stable-success?style=for-the-badge)
 ![Version](https://img.shields.io/badge/source-v9.5.0-blue?style=for-the-badge)
 ![Python](https://img.shields.io/badge/python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![GTK4](https://img.shields.io/badge/GTK4-libadwaita-4A86CF?style=for-the-badge&logo=gtk&logoColor=white)
